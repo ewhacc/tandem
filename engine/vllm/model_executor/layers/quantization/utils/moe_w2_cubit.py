@@ -732,6 +732,7 @@ def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
     if _FP4_FULL_MAP is None:
         with open(os.path.join(_FP4_FULL, "model.safetensors.index.json")) as f:
             _FP4_FULL_MAP = json.load(f)["weight_map"]
+    fp8_names = _fp4_full_fp8_prefix(lidx)
     owned = [e for e in range(E) if moe_w2_ep.local(e)]
     # plain TP (VLLM_MOE_W2_EP=0): this rank's 1/W slice of every expert's
     # intermediate dimension - w1/w3 rows and the matching w2 columns (and
@@ -745,12 +746,40 @@ def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
     dev = torch.device("cuda", torch.cuda.current_device())
     files: dict = {}
     try:
-        def get(name):
+        def get_raw(name):
             fn = _FP4_FULL_MAP[name]
             if fn not in files:
                 files[fn] = safe_open(os.path.join(_FP4_FULL, fn), "pt")
-            return files[fn].get_tensor(name).view(torch.uint8)
+            return files[fn].get_tensor(name)
+
+        def get(name):
+            return get_raw(name).view(torch.uint8)
         for i, e in enumerate(owned):
+            if fp8_names is not None:
+                # FP8 block-128 checkpoint (Qwen3.8): FP8 is the original;
+                # requantize to MXFP4 on the GPU (OCP scale rule)
+                b = f"{fp8_names}{e}."
+                parts = []
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    w = get_raw(b + proj + ".weight")
+                    sc = get_raw(b + proj + ".weight_scale_inv")
+                    parts.append(_fp8_block_dequant(w, sc))
+                g, u, d = parts
+                if sl:
+                    ip = g.shape[0] // tw
+                    r0, r1 = tr * ip, (tr + 1) * ip
+                    g, u, d = g[r0:r1], u[r0:r1], d[:, r0:r1]
+                n13, sc13 = _f32_to_mxfp4_nibbles(torch.cat([g, u]))
+                n2, sc2 = _f32_to_mxfp4_nibbles(d.contiguous())
+                assert n13.numel() == N13 * K13 and n2.numel() == N2 * K2, (
+                    f"VLLM_MOE_W2_FP4_FULL: {b} shapes {tuple(n13.shape)} / "
+                    f"{tuple(n2.shape)} do not match the model")
+                row = torch.cat([pack_fp4_fragment_major(n13),
+                                 pack_scales(sc13),
+                                 pack_fp4_fragment_major(n2),
+                                 pack_scales(sc2)])
+                host[i].copy_(row, non_blocking=False)
+                continue
             b = f"layers.{lidx}.ffn.experts.{e}."
             w1, w3 = get(b + "w1.weight"), get(b + "w3.weight")
             s1, s3 = get(b + "w1.scale"), get(b + "w3.scale")
@@ -786,6 +815,66 @@ def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
 
 
 _FP4_FULL_MAP = None
+_FP4_FULL_PREFIX: dict = {}
+
+
+def _fp4_full_fp8_prefix(lidx: int) -> str | None:
+    """HF-style FP8 checkpoint (`<...>layers.{l}.mlp.experts.{e}.gate_proj.
+    weight`, e4m3 + weight_scale_inv): the name prefix up to the expert id
+    for main-stack layer `lidx` (MTP copies `mtp.*` excluded), else None
+    (DeepSeek mxfp4 layout `layers.{l}.ffn.experts.{e}.w1.weight`)."""
+    if lidx in _FP4_FULL_PREFIX:
+        return _FP4_FULL_PREFIX[lidx]
+    import re
+    pat = re.compile(r"^(.*layers\.%d\.mlp\.experts\.)\d+\.gate_proj\.weight$"
+                     % lidx)
+    pre = None
+    for k in _FP4_FULL_MAP:
+        m = pat.match(k)
+        if m and not k.startswith("mtp."):
+            pre = m.group(1)
+            break
+    _FP4_FULL_PREFIX[lidx] = pre
+    return pre
+
+
+def _fp8_block_dequant(w8: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
+    """e4m3 [N, K] x f32 block-128 scales -> f32 [N, K] on GPU.
+    Exact in f32 (a 4-bit significand times an f32 scale)."""
+    dev = torch.device("cuda", torch.cuda.current_device())
+    assert w8.dtype == torch.float8_e4m3fn, w8.dtype
+    w = w8.to(dev).float()
+    sc = sc.to(dev).float()
+    n, k = w.shape
+    bn, bk = -(-n // sc.shape[0]), -(-k // sc.shape[1])
+    full = sc.repeat_interleave(bn, 0)[:n].repeat_interleave(bk, 1)[:, :k]
+    return w * full
+
+
+_E2M1_GRID_MID = None
+
+
+def _f32_to_mxfp4_nibbles(w: torch.Tensor):
+    """f32 [N, K] -> (e2m1 nibbles [N, K] u8, bit 3 = sign; UE8M0 [N, K/32]).
+    OCP MX scale rule e = floor(log2(amax)) - 2 (values past 6 x 2^e clip),
+    round to nearest grid point: QR1213 Qwen3.8 rel weight MSE 0.0140 (the
+    GLM sweep's round(log2(amax/6)) rule: 0.0157). Bit-identical to
+    tools/fake_mxfp4.py --scale floor (KL 0.0165 vs FP8 on stock vLLM)."""
+    global _E2M1_GRID_MID
+    if _E2M1_GRID_MID is None or _E2M1_GRID_MID.device != w.device:
+        g = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+                         device=w.device)
+        _E2M1_GRID_MID = (g[1:] + g[:-1]) / 2
+    n, k = w.shape
+    gr = w.view(n, k // 32, 32)
+    amax = gr.abs().amax(-1, keepdim=True)
+    e = torch.where(amax > 0, torch.floor(torch.log2(amax.clamp_min(1e-30))) - 2,
+                    torch.full_like(amax, -127.0)).clamp_(-127.0, 127.0)
+    x = (gr / torch.exp2(e)).abs().clamp(max=6.0)
+    mag = torch.bucketize(x, _E2M1_GRID_MID).to(torch.uint8)
+    nib = mag | (torch.signbit(gr).to(torch.uint8) << 3)
+    nib = torch.where(mag == 0, torch.zeros_like(nib), nib)   # +0 for zeros
+    return nib.view(n, k), (e + 127.0).to(torch.uint8).view(n, k // 32)
 
 
 def _fp4_hot_index(layer_key: int) -> dict[int, int] | None:
@@ -850,9 +939,11 @@ def _full_fp4_only_layer(layer, layer_key: int, dev, E: int, N13: int,
         _layer_cutoff() + 1, E, dev,
         w13_bytes=c13len + s13len, w2_bytes=c2len + s2len)
     btier._store.add_layer(layer_key)
+    sfx = ("weight_scale" if hasattr(layer, "w13_weight_scale")
+           else "weight_scale_inv")       # Fp8MoEMethod: *_weight_scale_inv
     if not _try_skip_requant(layer, layer_key, E, N13, K13, N2, K2,
-                             ("w13_weight", "w13_weight_scale", "w2_weight",
-                              "w2_weight_scale")):
+                             ("w13_weight", f"w13_{sfx}", "w2_weight",
+                              f"w2_{sfx}")):
         raise RuntimeError(f"moe_w2 full FP4 (checkpoint only): layer "
                            f"{layer_key} was not registered")
 
@@ -2452,6 +2543,18 @@ def build_layer_planes_fp8(layer, layer_key: int,
     if not _ensure_ready():
         raise RuntimeError("moe_w2 cubins missing or failed to load")
     dev = torch.device("cuda")
+    if getattr(layer, "_moe_w2_pack_skip", False):
+        # loader-skipped at create (plan_pack_skip): 0-byte stubs. Only full
+        # FP4 without base rows stages an FP8 checkpoint this way (Qwen3.8:
+        # the experts are requantized to MXFP4 from the checkpoint files).
+        E, N13, K13, N2, K2 = layer._moe_w2_shapes
+        _require_kernels(K13, K2, need_w4=moe_w2_delta.enabled())
+        if _FP4_FULL_ONLY:
+            _full_fp4_only_layer(layer, layer_key, dev, E, N13, K13, N2, K2)
+            return
+        raise RuntimeError(
+            f"moe_w2: fp8 layer {layer_key} was loader-skipped but no store "
+            "serves it (only VLLM_MOE_W2_BASE_NULL full FP4 is supported)")
     w13 = layer.w13_weight.data                       # [E, 2I, H] e4m3 (cpu)
     s13 = getattr(layer, f"w13_{scale_suffix}").data  # [E, 2I/128, H/128] f32
     w2 = layer.w2_weight.data                         # [E, H, I] e4m3
@@ -3036,7 +3139,9 @@ def _route_prep_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
     m = i < n
     e = tl.load(ids_ptr + i, mask=m, other=0)
     if REMAP:
-        own = tl.load(emap_ptr + e, mask=m, other=-1) >= 0
+        # padding ids (-1) are not this rank's: never read emap out of range
+        inr = m & (e >= 0) & (e < n_exp)
+        own = tl.load(emap_ptr + e, mask=inr, other=-1) >= 0
         w = tl.load(w_ptr + i, mask=m, other=0.0)
         tl.store(w_out_ptr + i, tl.where(own, w, tl.zeros_like(w)), mask=m)
         fb = tl.load(fb_ptr).to(e.dtype)
@@ -3075,7 +3180,8 @@ def _decode_sort_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
     e = tl.load(ids_ptr + i, mask=m, other=0)
     key_ok = m
     if REMAP:
-        own = tl.load(emap_ptr + e, mask=m, other=-1) >= 0
+        inr = m & (e >= 0) & (e < n_exp)
+        own = tl.load(emap_ptr + e, mask=inr, other=-1) >= 0
         w = tl.load(w_ptr + i, mask=m, other=0.0)
         tl.store(w_out_ptr + i, tl.where(own, w, tl.zeros_like(w)), mask=m)
         key_ok = m & own
@@ -3107,11 +3213,15 @@ def _decode_sort_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
     tl.store(inv_ptr + i, pos, mask=key_ok)
     npost = tl.sum(tl.where(first, pad, 0), axis=0)
     tl.store(npost_ptr, npost)
-    sl = tl.arange(0, BS)
-    hit = (pos[None, :] == sl[:, None]) & key_ok[None, :]
-    has = tl.sum(hit.to(tl.int32), axis=1) > 0
-    src = tl.sum(tl.where(hit, i[None, :], 0), axis=1)
-    tl.store(sorted_ptr + sl, tl.where(has, src, n), mask=sl < n_slots)
+    # sorted ids: fill with n, then each route scatters its own slot. The old
+    # [BS, BN] slot-x-route match was 8192 x 128 per layer at 16 streams
+    # (slots padded to the 64-row block per expert): 13 of 87 ms per step (BD1204)
+    for s0 in range(0, BS, 1024):
+        sl = s0 + tl.arange(0, 1024)
+        tl.store(sorted_ptr + sl, tl.full(sl.shape, 0, tl.int32) + n,
+                 mask=sl < n_slots)
+    tl.debug_barrier()
+    tl.store(sorted_ptr + pos, i, mask=key_ok & (pos < n_slots))
     b = tl.arange(0, BM) * B
     inb = first[None, :] & (off[None, :] <= b[:, None]) & \
         (b[:, None] < off[None, :] + pad[None, :])
@@ -4487,6 +4597,17 @@ def _exl3_prefill_ensure_ok(x: torch.Tensor) -> bool:
     return True
 
 
+def _real_batch() -> bool:
+    """False on vLLM's dummy forwards (KV profiling, warmup), which run with
+    forward_context.attn_metadata=None; True outside a forward context
+    (tools/tests)."""
+    try:
+        from vllm.forward_context import get_forward_context
+        return get_forward_context().attn_metadata is not None
+    except (ImportError, AssertionError):
+        return True
+
+
 def _exl3_base_ensure_ok(x: torch.Tensor) -> bool:
     """True when the paged base may run the synchronous prefill-ensure
     fetch: a prefill-sized call on a REAL batch, outside capture. Same
@@ -4871,11 +4992,24 @@ def _route_trace(x, topk_weights, topk_ids, layer_key) -> None:
     if (torch.distributed.is_initialized()
             and torch.distributed.get_rank() != 0):
         return
+    if _RT.get("pend"):
+        st = _RT["steps"][-1]
+        st[1] = st[1].to(torch.int32).cpu()
+        st[2] = st[2].to(torch.int32).cpu()
+        _RT["pend"] = False
     T = topk_ids.shape[0]
     xs = (x.to(torch.float16).clone()
           if _ROUTE_TRACE_X and T <= _ROUTE_TRACE_X_MAXT else None)
+    # per route: resident in a GPU pool at call time (base or FP4 tier)
+    from vllm.model_executor.layers.quantization.utils import moe_w2_delta
+    res = None
+    for tier in (moe_w2_delta._BASE_TIER, moe_w2_delta._TIER):
+        if tier is not None and layer_key < tier.n_layers:
+            r = tier.slot_table[layer_key][topk_ids.long()] >= 0
+            res = r if res is None else (res | r)
     _RT["buf"].append((layer_key, T, topk_ids.to(torch.int16).clone(),
-                       topk_weights.to(torch.float16).clone(), xs))
+                       topk_weights.to(torch.float16).clone(), xs,
+                       res.to(torch.int8) if res is not None else None))
     _RT["calls"] += 1
     if xs is not None:
         _RT["xbytes"] += xs.numel() * 2
@@ -4892,15 +5026,21 @@ def route_trace_step(input_ids, positions) -> None:
     if (torch.distributed.is_initialized()
             and torch.distributed.get_rank() != 0):
         return
-    T = int(input_ids.shape[0])
-    _RT["steps"].append((_RT["calls"], input_ids.to(torch.int32).cpu(),
-                         positions.to(torch.int32).cpu()))
+    # the V2 runner writes the last sampled token into the id buffer on the
+    # GPU after this hook: keep views and copy them at the step's first MoE
+    # call (the forward has consumed the final ids by then)
+    _RT["steps"].append([_RT["calls"], input_ids, positions])
+    _RT["pend"] = True
 
 
 def _route_trace_flush() -> None:
     import numpy as np
     buf, _RT["buf"] = _RT["buf"], []
-    steps, _RT["steps"] = _RT["steps"], []
+    if _RT.get("pend") and _RT["steps"]:
+        keep = [_RT["steps"].pop()]          # its MoE calls are not in buf yet
+    else:
+        keep = []
+    steps, _RT["steps"] = _RT["steps"], keep
     _RT["xbytes"] = 0
     if not buf:
         return
@@ -4910,6 +5050,8 @@ def _route_trace_flush() -> None:
         "ids": torch.cat([b[2] for b in buf]).cpu().numpy(),
         "w": torch.cat([b[3] for b in buf]).cpu().numpy(),
     }
+    if all(b[5] is not None for b in buf):
+        out["res"] = torch.cat([b[5] for b in buf]).cpu().numpy()
     if steps:
         # call index (global) at which each step starts, its ids, positions
         out["step_call"] = np.array([st[0] for st in steps], np.int64)
@@ -4942,7 +5084,10 @@ def _moe_w2_forward(
     topk_ids: torch.Tensor,
     layer_key: int,
 ) -> torch.Tensor:
-    return _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key)
+    y = _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key)
+    if moe_w2_shadow._A["last"] is not None:
+        moe_w2_shadow.approx_add(x, y, layer_key)
+    return y
 
 
 def _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key, on_slice=None):
@@ -5143,18 +5288,23 @@ def _moe_w2_forward_timed(
     prefill = T > _PREFILL_T
     mblock = (_VQ_PREFILL_MB if vq_enabled() else 16) if prefill else _BLOCK
     hsplit = False
-    if not prefill and st.get("base", False):
+    hpre = False             # RG1208b: helper prefill (alt split, eager)
+    if st.get("base", False):
         from vllm.model_executor.layers.quantization.utils import (
             moe_w2_cpu, moe_w2_helper)
-        hsplit = moe_w2_cpu.helper_split(layer_key, T)
-    fused_prep = _FUSED_PREP and not prefill and not hsplit
+        if not prefill:
+            hsplit = moe_w2_cpu.helper_split(layer_key, T)
+        if not hsplit:
+            hpre = moe_w2_cpu.helper_prefill(layer_key, T)
+    hroute = hsplit or hpre  # the helper's routes leave the main GPU
+    fused_prep = _FUSED_PREP and not prefill and not hroute
     prep_done = False      # seen marks + route_log already written
     dsort = (fused_prep and _DECODE_SORT
              and topk_ids.numel() <= _DECODE_SORT_MAX)
     inv_pre = None         # inverse map from _decode_sort
-    if hsplit:
+    if hroute:
         full_ids, full_w = topk_ids, topk_weights
-    if moe_w2_ep.active() and hsplit:
+    if moe_w2_ep.active() and hroute:
         # tensor parallel + helper split: this rank's routes only (EP
         # remap), then its helper's experts leave the main GPU's GEMMs;
         # request() gets the rank's full routing (other ranks' routes at
@@ -5194,7 +5344,7 @@ def _moe_w2_forward_timed(
                 topk_ids, mblock, st["E"], expert_map=ep_map,
                 ignore_invalid_experts=True)
         topk_ids = ep_ids
-    elif hsplit:
+    elif hroute:
         # helper alt split: the helper's experts leave the main GPU's GEMMs,
         # seen marks and fetches; moe_w2_cpu.request gets the full routing
         h_own, h_fb = moe_w2_cpu.helper_own(layer_key)
@@ -5214,6 +5364,8 @@ def _moe_w2_forward_timed(
                                     None, None, st["E"])
         sorted_ids, expert_blocks, num_post = moe_align_block_size(
             topk_ids, mblock, st["E"])
+    if hpre:
+        moe_w2_cpu.helper_prefill_start(layer_key, x, full_ids, full_w)
     slots = sorted_ids.numel()
     pairs = slots // mblock
     # st["K2"] = per-rank expert intermediate I (w2 contraction), st["K13"] =
@@ -5282,6 +5434,7 @@ def _moe_w2_forward_timed(
     res_args = None          # PF4: (mode, row1, row2) for the unpermute
     cpu_on = False           # E2: this layer's misses are computed on the CPU
     use_pf4 = False        # prefill-FP4 (resident AND base modes; _PREFILL_FP4)
+    pfg = False            # PFK1206: grouped FP4 prefill GEMM (moe_w2_pfgemm)
     if torch.cuda.is_current_stream_capturing():
         # first capture freezes the workspace sizes (see _workspaces)
         _WS["frozen"] = True
@@ -5301,17 +5454,23 @@ def _moe_w2_forward_timed(
             btier.notify_capture()
             if tier is not None:
                 tier.notify_capture()
-        elif prefill and not _SLICE_SKIP_ENSURE:
+        elif prefill and not _SLICE_SKIP_ENSURE and _real_batch():
+            # WS1207: never on the KV-profiling dummy run — its junk routing
+            # filled the whole FP4 pool before the ranking warm start, which
+            # then found no cold slot (warm start: 0 experts on every boot)
             ens = (_SLICE_ENSURE_IDS[0] if _SLICE_ENSURE_IDS[0] is not None
                    else topk_ids)
             moe_w2_anchor.note(btier, layer_key, ens)
             ens = ens.view(-1)
+            if hroute and _SLICE_ENSURE_IDS[0] is not None:
+                # the sliced chunk's ids still name the helper's experts
+                ens = ens[h_own[ens.long()] == 0]
             if moe_w2_ep.active() and _SLICE_ENSURE_IDS[0] is not None:
                 # the sliced chunk's ids are global (saved before the EP
                 # remap): keep this rank's own experts (VQR2: the base cache
                 # fetched the other rank's too, and a compact store has none)
                 w_, r_ = moe_w2_ep.ids()
-                ens = ens[(ens % w_) == r_]
+                ens = ens[(ens >= 0) & ((ens % w_) == r_)]   # -1 % 2 == 1
             if not _FP4_FULL:
                 with prefill_timers.span("ensure_base"):
                     btier.ensure_resident(layer_key, ens)
@@ -5430,6 +5589,12 @@ def _moe_w2_forward_timed(
             # prefill-FP4 over the base cache, NON-split: w4 sub-entries
             # read full-FP4 sections from the need-pool slots.
             fslot_row = tier.slot_table[layer_key]
+            from vllm.model_executor.layers.quantization.utils import (
+                moe_w2_pfgemm)
+            # large chunks: one grouped GEMM per layer half instead of the
+            # w4 sub-entries (the builder still fills them; unused then)
+            pfg = (moe_w2_pfgemm.supported() and T >= moe_w2_pfgemm.MIN_T
+                   and mblock in (8, 16, 32))
             _desc_build_kernel_base_delta_prefill4[
                     (triton.cdiv(pairs, 256),)](
                 expert_blocks, num_post, slot_row, fslot_row,
@@ -5648,6 +5813,22 @@ def _moe_w2_forward_timed(
     # desc/kernel only ever touch the first `pairs*16` rows (num_post <= pairs*16),
     # so repack exactly that tile-aligned region. Rows [pairs*16:slots] are unused
     # filler (never read). Capacity is fine: pairs*16 <= slots <= a1.shape[0]-4.
+    def _pfgemm(half):
+        # PFK1206 grouped FP4 GEMM over the 16-row expert blocks; reads the
+        # same row-major e4m3 activations / f32 scales as the w4 sub-entries
+        from vllm.model_executor.layers.quantization.utils import (
+            moe_w2_pfgemm)
+        if half == 0:
+            a, as_, c, K, N = ws["a1"], ws["as1"], ws["c13"], st["K13"], st["N13"]
+            off_w, off_s = 0, st["off4_s13"]
+        else:
+            a, as_, c, K, N = ws["a2"], ws["as2"], ws["c2"], st["K2"], st["N2"]
+            off_w, off_s = st["off4_c2"], st["off4_s2"]
+        moe_w2_pfgemm.gemm(
+            a, as_, c, expert_blocks[:pairs], num_post, fslot_row,
+            tier.pool.data_ptr(), tier.slot_bytes, off_w, off_s, st["E"],
+            K, N, mblock, T * top_k / max(1, st["E"]), stream)
+
     def _gemm1():
         if use_afrag:
             _afrag_repack(ws["a1"], ws["a1f"], pairs, st["K13"])
@@ -5662,6 +5843,8 @@ def _moe_w2_forward_timed(
             if moe_w2_delta.split_enabled():
                 _launch("w4q", st["K13"], ws["desc4s"][0], st["N13"],
                         pairs * (mblock // 4), stream)
+            elif pfg:
+                _pfgemm(0)
             else:
                 _launch("w4", st["K13"], d[2], st["N13"], pairs * (mblock // 4),
                         stream)
@@ -5742,6 +5925,8 @@ def _moe_w2_forward_timed(
             if moe_w2_delta.split_enabled():
                 _launch("w4q", st["K2"], ws["desc4s"][1], st["N2"],
                         pairs * (mblock // 4), stream)
+            elif pfg:
+                _pfgemm(1)
             else:
                 _launch("w4", st["K2"], d[3], st["N2"], pairs * (mblock // 4),
                         stream)
@@ -5785,6 +5970,9 @@ def _moe_w2_forward_timed(
         res = gath[:dump].view(T, top_k, H).sum(dim=1).to(x.dtype)
         if cpu_on:
             moe_w2_cpu.join(layer_key, res)
+        if hpre:
+            with prefill_timers.span("helper_join"):
+                moe_w2_cpu.helper_prefill_join(layer_key, res)
         return res
 
     n_routes = T * top_k
@@ -5828,6 +6016,9 @@ def _moe_w2_forward_timed(
     )
     if cpu_on:
         moe_w2_cpu.join(layer_key, out)
+    if hpre:
+        with prefill_timers.span("helper_join"):
+            moe_w2_cpu.helper_prefill_join(layer_key, out)
     if not prefill:
         from vllm.model_executor.layers.quantization.utils import moe_w2_cpu
         moe_w2_cpu.hint_join()       # the side-stream lookahead forked above
@@ -5848,8 +6039,12 @@ def _decode_sort(layer_key, ids, w, ids_out, w_out, emap, fb, n_exp, block):
     from vllm.model_executor.layers.quantization.utils import (
         moe_w2_delta, moe_w2_looka)
     btier = moe_w2_delta._BASE_TIER
+    # looka's route_log readers (LOOKA/PILOT) need last step's ids before
+    # the overwrite; the hint-only predictor (COLD_HINT / full-FP4 CPU_PF)
+    # never reads it, so it folds too (PQ1214: Qwen ran 4 extra launches
+    # per layer on the routed critical path)
     fold = (_LAYERS[layer_key].get("base", False) and btier is not None
-            and not moe_w2_delta._COUNT and not moe_w2_looka.enabled()
+            and not moe_w2_delta._COUNT and not moe_w2_looka.wants_route_log()
             and btier.seen.dtype == torch.uint8)
     tier = moe_w2_delta._TIER if fold else None
     if fold and tier is not None and tier.seen.dtype != torch.uint8:
@@ -5892,7 +6087,7 @@ def _route_prep(layer_key, ids, w, ids_out, w_out, emap, fb, n_exp) -> bool:
         moe_w2_delta, moe_w2_looka)
     btier = moe_w2_delta._BASE_TIER
     fold = (_LAYERS[layer_key].get("base", False) and btier is not None
-            and not moe_w2_delta._COUNT and not moe_w2_looka.enabled()
+            and not moe_w2_delta._COUNT and not moe_w2_looka.wants_route_log()
             and btier.seen.dtype == torch.uint8)
     tier = moe_w2_delta._TIER if fold else None
     if fold and tier is not None and tier.seen.dtype != torch.uint8:

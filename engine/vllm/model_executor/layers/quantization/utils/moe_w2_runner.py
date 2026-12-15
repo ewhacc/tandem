@@ -86,6 +86,21 @@ def mark_entry() -> None:
     resolve_pending()
 
 
+_TIE_STEPS = [0]
+
+
+def _tie_report() -> None:
+    """VLLM_MOE_W2_TOPK_TIESTAT=1: log the indexer top-k tie counters."""
+    from vllm.model_executor.layers import indexer_topk
+    if not indexer_topk._TIESTAT:
+        return
+    _TIE_STEPS[0] += 1
+    if _TIE_STEPS[0] % 1000 == 0:
+        r = indexer_topk.tie_stat_report()
+        if r:
+            logger.info("moe_w2 TIESTAT step %d: %s", _TIE_STEPS[0], r)
+
+
 def pre_forward(runner, scheduler_output, input_ids, num_scheduled_tokens,
                 max_num_scheduled_tokens) -> None:
     """Before the step's forward: drain the managers, reserve the prefetch
@@ -108,6 +123,13 @@ def pre_forward(runner, scheduler_output, input_ids, num_scheduled_tokens,
         else:
             _w2_tier.wait_manager_idle()
     _w2m.mark("mgr_wait")
+    _tie_report()
+    from vllm.model_executor.layers.quantization.utils import moe_w2_rbias
+    if moe_w2_rbias.enabled():
+        moe_w2_rbias.update(
+            moe_w2_delta._BASE_TIER, moe_w2_delta._TIER,
+            int(scheduler_output.total_num_scheduled_tokens),
+            max_num_scheduled_tokens <= 4)
     from vllm.model_executor.layers.quantization.utils import moe_w2_lend
     if moe_w2_lend.enabled():
         # V1: no per-request prefill state here; a step above LEND_MIN
@@ -321,6 +343,11 @@ def _direct_step_close(btier):
         moe_w2_vprefetch)
     moe_w2_vprefetch.snapshot()
     st["steps"] += 1
+    # step clock for the step-based count decay (VLLM_MOE_W2_DELTA_DECAY_STEPS)
+    from vllm.model_executor.layers.quantization.utils import moe_w2_delta
+    for _t in {id(btier): btier, id(moe_w2_delta._TIER): moe_w2_delta._TIER}.values():
+        if _t is not None and hasattr(_t, "_steps_total"):
+            _t._steps_total += 1
     if st["steps"] % _DIRECT_LOG_EVERY == 0:
         tot = int(st["tot"].item())
         logger.info(
@@ -1536,6 +1563,12 @@ def post_kv_init(runner) -> None:
                                             else runner.input_buffers.input_ids))
     except Exception as e:  # noqa: BLE001 - optional, never fatal
         logger.warning("moe_w2 VPREFETCH arm failed: %s", e)
+    try:
+        from vllm.model_executor.layers.quantization.utils import moe_w2_rbias
+        moe_w2_rbias.arm(runner.get_model(), moe_w2_delta._BASE_TIER,
+                         moe_w2_delta._TIER)
+    except Exception as e:  # noqa: BLE001 - opt-in experiment, never fatal
+        logger.warning("moe_w2 ROUTE_BIAS arm failed: %s", e)
     from vllm.model_executor.layers.quantization.utils import moe_w2_cpu
     moe_w2_cpu.arm(moe_w2_delta._BASE_TIER)
     # A bad static list must fail the boot (fail-fast contract).
@@ -1597,6 +1630,13 @@ def v2_pre_forward(runner, input_batch) -> None:
             tier.wait_manager_idle()
     if _GPROF:
         _gprof_add("mgr", time.perf_counter() - t0)
+    _tie_report()
+    from vllm.model_executor.layers.quantization.utils import moe_w2_rbias
+    if moe_w2_rbias.enabled():
+        _pf = getattr(input_batch, "is_prefilling_np", None)
+        moe_w2_rbias.update(
+            moe_w2_delta._BASE_TIER, moe_w2_delta._TIER, int(num_tokens),
+            not (_pf is not None and bool(_pf.any())))
     from vllm.model_executor.layers.quantization.utils import moe_w2_lend
     if moe_w2_lend.enabled():
         ctx = 0

@@ -1,3 +1,5 @@
+vllm/distributed/device_communicators/cuda_communicator.py
+vllm/distributed/device_communicators/tandem_car.py
 vllm/engine/arg_utils.py
 vllm/entrypoints/serve/middleware/ip_allow.py
 vllm/entrypoints/serve/middleware/tandem_panel.html
@@ -6,6 +8,7 @@ vllm/envs.py
 vllm/model_executor/kernels/linear/mxfp8/emulation.py
 vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
 vllm/model_executor/kernels/mhc/tilelang.py
+vllm/model_executor/layers/fused_moe/runner/moe_runner.py
 vllm/model_executor/layers/indexer_topk.py
 vllm/model_executor/layers/quantization/fp8.py
 vllm/model_executor/layers/quantization/mxfp4.py
@@ -23,8 +26,10 @@ vllm/model_executor/layers/quantization/utils/moe_w2_lend.py
 vllm/model_executor/layers/quantization/utils/moe_w2_looka.py
 vllm/model_executor/layers/quantization/utils/moe_w2_metrics.py
 vllm/model_executor/layers/quantization/utils/moe_w2_mma.py
+vllm/model_executor/layers/quantization/utils/moe_w2_pfgemm.py
 vllm/model_executor/layers/quantization/utils/moe_w2_planes_cache.py
 vllm/model_executor/layers/quantization/utils/moe_w2_planes.py
+vllm/model_executor/layers/quantization/utils/moe_w2_rbias.py
 vllm/model_executor/layers/quantization/utils/moe_w2_runner.py
 vllm/model_executor/layers/quantization/utils/moe_w2_shadow.py
 vllm/model_executor/layers/quantization/utils/moe_w2_store.py
@@ -36,6 +41,7 @@ vllm/model_executor/layers/quantization/utils/prefill_timers.py
 vllm/model_executor/layers/quantization/utils/tandem_gemv8.py
 vllm/model_executor/layers/quantization/utils/tandem_pkg.py
 vllm/model_executor/layers/quantization/utils/tandem_stats.py
+vllm/model_executor/layers/sparse_attn_indexer.py
 vllm/model_executor/model_loader/ep_weight_filter.py
 vllm/model_executor/warmup/jit_warmup_triton_helper.py
 vllm/models/deepseek_v41/common/engram_e2m1.py
@@ -47,6 +53,7 @@ vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py
 vllm/models/deepseek_v41/common/ops/indexer_k_store.py
 vllm/models/deepseek_v41/compressor.py
 vllm/models/deepseek_v41/nvidia/engram.py
+vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
 vllm/models/deepseek_v41/nvidia/model.py
 vllm/models/deepseek_v41/nvidia/ops/o_proj.py
 vllm/models/deepseek_v41/nvidia/ops/w8a16_wo_a.py
@@ -62,9 +69,16 @@ vllm/models/deepseek_v4/nvidia/model.py
 vllm/models/deepseek_v4/nvidia/ops/o_proj.py
 vllm/models/deepseek_v4/nvidia/ops/triton_ada_fp8_bmm.py
 vllm/models/deepseek_v4/sparse_mla.py
+vllm/models/qwen4_exp/common/ngram_embedding.py
+vllm/models/qwen4_exp/common/ple_files.cpp
+vllm/models/qwen4_exp/common/ple_files.py
+vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+vllm/tokenizers/deepseek_v41_encoding_literal.py
+vllm/tokenizers/deepseek_v41.py
 vllm/utils/deep_gemm.py
 vllm/utils/flashinfer.py
 vllm/v1/attention/backends/mla/sparse_swa.py
+vllm/v1/attention/ops/triton_mqa_logits_dsv4.py
 vllm/v1/attention/ops/triton_paged_mqa_logits_dsv4.py
 vllm/v1/attention/ops/triton_sparse_mla_dsv4.py
 vllm/v1/core/sched/scheduler.py
@@ -73,6 +87,3 @@ vllm/v1/outputs.py
 vllm/v1/worker/gpu/model_runner.py
 vllm/v1/worker/gpu_model_runner.py
 vllm/v1/worker/gpu_worker.py
-vllm/distributed/device_communicators/cuda_communicator.py
-vllm/distributed/device_communicators/tandem_car.py
-vllm/model_executor/layers/fused_moe/runner/moe_runner.py

@@ -75,8 +75,10 @@ def should_skip_weight(
 ) -> bool:
     """Return ``True`` if *weight_name* is an expert weight that does not
     belong to the local rank and should be skipped during loading."""
-    if _ENGRAM_FILES and ".engram.embed." in weight_name:
-        # Tandem: Engram rows are read from the files at run time
+    if _ENGRAM_FILES and (".engram.embed." in weight_name
+                          or ".ngram_embedding.shard_" in weight_name):
+        # Tandem: Engram (DeepSeek-V4.1) / PLE n-gram (Qwen3.8) rows are read
+        # from the files at run time
         return True
     if local_expert_ids is None:
         return False

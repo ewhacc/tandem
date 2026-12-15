@@ -181,9 +181,14 @@ def record(layer_key: int, x: torch.Tensor, topk_ids: torch.Tensor,
     w = _gate_w.get(layer_key + 1)
     if not (_LOOKA or _PILOT):
         # (the MTP layer's router has its own expert set)
+        from vllm.model_executor.layers.quantization.utils import (
+            moe_w2_cpu)
+        # no CPU engine (CPU=0): nobody consumes the hint, and the torch
+        # fallback below costs ~9 launches per layer on the main stream
+        # (PQ1214: CPU=0 b1 -5%)
+        if not moe_w2_cpu.on():
+            return
         if w is not None and w.shape[0] == _gate_w[layer_key].shape[0]:
-            from vllm.model_executor.layers.quantization.utils import (
-                moe_w2_cpu)
             if not moe_w2_cpu.hint_predict(layer_key + 1, x, w,
                                            _gate_b.get(layer_key + 1),
                                            _scoring, _PILOT_K):

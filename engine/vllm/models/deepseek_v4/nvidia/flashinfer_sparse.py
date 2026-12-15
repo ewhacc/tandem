@@ -669,6 +669,9 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         if current_platform.get_device_capability().major < 9:
             # Triton sparse-MLA + paged indexer ports: validate them on this
             # silicon once, at init (a codegen regression fails the boot)
+            from vllm.v1.attention.ops.triton_mqa_logits_dsv4 import (
+                dsv4_mqa_logits_self_test,
+            )
             from vllm.v1.attention.ops.triton_paged_mqa_logits_dsv4 import (
                 dsv4_paged_mqa_logits_self_test,
             )
@@ -678,6 +681,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
 
             dsv4_sparse_mla_self_test()
             dsv4_paged_mqa_logits_self_test()
+            dsv4_mqa_logits_self_test()
         elif not has_flashinfer_sparse_mla_sm120_config(
             self.padded_heads, required_topk
         ):

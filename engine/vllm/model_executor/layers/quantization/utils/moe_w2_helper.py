@@ -28,10 +28,94 @@ import os
 
 import torch
 import triton
+import triton.language as tl
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+# HF1207c: the combine tail (zeros + where + index_copy + sum, ~10 small
+# kernels in every helper graph) as two deterministic kernels (no atomics,
+# so graph replays stay bit-identical). 0 = the old torch chain.
+_FUSED = os.getenv("VLLM_MOE_W2_HELPER_FUSED", "1") == "1"
+# HF1207h: the graph front (route mask/where/hmap ops, x quant + slot gather)
+# as two launches; needs _FUSED. 0 = the torch chain.
+_FRONT = _FUSED and os.getenv("VLLM_MOE_W2_HELPER_FRONT", "1") == "1"
+
+
+@triton.jit
+def _inv_kernel(sorted_ptr, inv_ptr, n_slots, n_routes, BLOCK: tl.constexpr):
+    """inv[route] = its slot in moe_align's sorted order (padding skipped);
+    inv starts at -1 (routes with no slot)."""
+    s = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = s < n_slots
+    r = tl.load(sorted_ptr + s, mask=m, other=n_routes)
+    tl.store(inv_ptr + r, s, mask=m & (r < n_routes))
+
+
+@triton.jit
+def _combine_kernel(c2_ptr, inv_ptr, w_ptr, ids_ptr, y_addr, H, E,
+                    KC: tl.constexpr, BLOCK: tl.constexpr,
+                    PEER: tl.constexpr):
+    """y[t] = sum_k c2[inv[t, k]] * w[t, k] in fp32, k in order; routes of
+    the dummy expert E (not this engine's) or without a slot add 0.
+    y_addr: a device address, local or (PEER) the main GPU's memory over
+    P2P; PEER fences the stores system-wide before the stream's ack."""
+    y_ptr = y_addr.to(tl.pointer_type(tl.float32))
+    t = tl.program_id(0)
+    h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = h < H
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for k in tl.static_range(KC):
+        s = tl.load(inv_ptr + t * KC + k)
+        e = tl.load(ids_ptr + t * KC + k)
+        wt = tl.load(w_ptr + t * KC + k).to(tl.float32)
+        ok = (s >= 0) & (e != E)
+        v = tl.load(c2_ptr + tl.maximum(s, 0).to(tl.int64) * H + h,
+                    mask=m & ok, other=0.0).to(tl.float32)
+        acc += v * wt
+    tl.store(y_ptr + t * H + h, acc, mask=m)
+    if PEER:
+        tl.inline_asm_elementwise("fence.sc.sys;\n\tmov.b32 $0, $1;",
+                                  "=r,r", [t], dtype=tl.int32,
+                                  is_pure=False, pack=1)
+
+
+@triton.jit
+def _route_prep_kernel(ids_ptr, w_ptr, msk_ptr, hmap_ptr, ids_o, w_o, n, E,
+                       nl, POOL: tl.constexpr, BLOCK: tl.constexpr):
+    """The request block's routes -> this engine's (ids, w) in one launch:
+    masked-off routes get weight 0 and the dummy id; held routes map to
+    their row (fixed slice: hmap; POOL: expert ids, rows looked up later)."""
+    j = tl.arange(0, BLOCK)
+    m = j < n
+    e = tl.minimum(tl.maximum(tl.load(ids_ptr + j, mask=m, other=0), 0), E)
+    on = tl.load(msk_ptr + j, mask=m, other=0) != 0
+    if POOL:
+        loc = e
+        dummy = E
+    else:
+        loc = tl.load(hmap_ptr + e, mask=m, other=0)
+        dummy = nl
+    tl.store(ids_o + j, tl.where(on, loc, dummy), mask=m)
+    tl.store(w_o + j, tl.where(on, tl.load(w_ptr + j, mask=m, other=0.0),
+                               0.0), mask=m)
+
+
+def _enable_peer(src: int, dst: int) -> bool:
+    """Let device src's kernels store into device dst's memory (P2P)."""
+    if src == dst or not torch.cuda.can_device_access_peer(src, dst):
+        return False
+    cu = ctypes.CDLL("libcuda.so.1")
+    with torch.cuda.device(src):
+        torch.cuda.current_stream()           # src's primary context current
+        dev, peer = ctypes.c_int(), ctypes.c_void_p()
+        if cu.cuDeviceGet(ctypes.byref(dev), dst) != 0:
+            return False
+        if cu.cuDevicePrimaryCtxRetain(ctypes.byref(peer), dev) != 0:
+            return False
+        r = cu.cuCtxEnablePeerAccess(peer, 0)
+    return r in (0, 704)    # 704: CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
 
 _DEV = os.getenv("VLLM_MOE_W2_CPU_HELPER", "").strip()
 BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
@@ -41,8 +125,46 @@ def enabled() -> bool:
     return _DEV != ""
 
 
+def devices() -> list:
+    """Helper device indices (VLLM_MOE_W2_CPU_HELPER, comma list: a helper
+    group; RG1207 multi-helper, each device holds its own share)."""
+    return [int(d) for d in _DEV.split(",") if d.strip() != ""]
+
+
+def warm_gbs() -> list:
+    """GiB per helper device: VLLM_MOE_W2_HELPER_GB is one value per device
+    (comma list) or one value for every device."""
+    v = [float(x) for x in
+         (os.getenv("VLLM_MOE_W2_HELPER_GB", "0") or "0").split(",")]
+    n = max(len(devices()), 1)
+    return v * n if len(v) == 1 else v
+
+
 def warm_gb() -> float:
-    return float(os.getenv("VLLM_MOE_W2_HELPER_GB", "0") or 0)
+    """The helper group's total GiB."""
+    return sum(warm_gbs())
+
+
+def partition(sets: list, keys, n_experts: int, caps: list) -> list:
+    """Split each layer's helper experts over the group's devices in
+    ranking order, in proportion to capacity (caps), so every device gets
+    its share of hot and cold experts. Returns per device a sets list."""
+    G = len(caps)
+    if G == 1:
+        return [sets]
+    rank = ranking(keys, n_experts)
+    tot = sum(caps)
+    out = [[[] for _ in keys] for _ in range(G)]
+    for i, k in enumerate(keys):
+        held = set(sets[i])
+        cnt = [0] * G
+        for e in rank[k]:
+            if e not in held:
+                continue
+            g = min(range(G), key=lambda j: (cnt[j] + 1) * tot / caps[j])
+            out[g][i].append(e)
+            cnt[g] += 1
+    return [[sorted(x) for x in d] for d in out]
 
 
 def split_mode() -> bool:
@@ -130,14 +252,20 @@ class Helper:
     def __init__(self, S, host, slot_bytes: int, off_s13: int, off_c2: int,
                  off_s2: int, H: int, I: int, E: int, kcap: int, tcap: int,
                  limit, sets=None, fetch=None, msk=None, y=None, vq=None,
-                 pool_rows=0):
+                 pool_rows=0, tier="w2", y_peer=None, dev=None):
         """sets (warm-set mode): per layer the expert ids held here, filled
         through fetch(i, ids) -> host row tensors; msk / y: the helper's own
         pinned mask and output blocks (default S.msk / S.y). vq: the raw
         e4m3 pattern table (numpy u8) for vector-code planes. pool_rows > 0
         (dynamic mode): one row pool shared by all layers, hmap[i] maps a
         route id to its pool row (pool_rows = not held); rows change at run
-        time through load_row / publish / unpublish."""
+        time through load_row / publish / unpublish. tier="w4" (HF1207,
+        full FP4): the rows are FP4 tier slots ([fp4_13|sc13|fp4_2|sc2],
+        offsets off4_*) computed by the native moe_w4 mma kernel; same
+        descriptor layout as the w2 rows, only the kernel differs.
+        y_peer ([n, tcap, H] f32 on the main GPU, fused combine only): the
+        combine stores y there over P2P instead of the pinned y block;
+        self.y_peer stays None when P2P can't be enabled."""
         from vllm.model_executor.layers.quantization.utils import (
             moe_w2_cubit, moe_w2_triton)
         # vLLM tracks the current stream itself (patched set_stream); the
@@ -152,7 +280,16 @@ class Helper:
         self.kcap, self.limit = kcap, limit
         self.slot_bytes = slot_bytes
         self.offs = (0, off_s13, off_c2, off_s2)
-        self.dev = torch.device(f"cuda:{int(_DEV)}")
+        self.tier = tier
+        if tier == "w4" and vq is not None:
+            raise ValueError("helper: FP4 rows and vector codes exclude "
+                             "each other")
+        self.dev = torch.device(
+            f"cuda:{devices()[0] if dev is None else int(dev)}")
+        self.y_peer = None
+        if (y_peer is not None and _FUSED
+                and _enable_peer(self.dev.index, y_peer.device.index)):
+            self.y_peer = y_peer
         self.buckets = [b for b in BUCKETS if b <= tcap]
         if self.buckets[-1] != tcap:
             self.buckets.append(tcap)
@@ -238,7 +375,9 @@ class Helper:
                         f(d, self.vq_tab, n_rows, pairs, stream))
                 self.native = True
                 self.kind = f"VQ {dot}, parity {max(worst.values()):.1e}"
+                self.pf = self._prefill_launchers(moe_w2_vq, H, I, P, dot)
             else:
+                self.pf = None
                 self.fns = moe_w2_triton.make_launchers(
                     (H, I), fp8=(moe_w2_triton.dot_mode() == "fp8"))
                 self.kind = "Triton"
@@ -251,6 +390,13 @@ class Helper:
                         (H, I), fallback=self.fns))
                     self.native = True
                     self.kind = "mma.sync"
+            if tier == "w4":
+                if ("w4", H) not in self.fns or not getattr(
+                        self.fns[("w4", H)], "native", False):
+                    raise RuntimeError("helper: FP4 rows need the native "
+                                       "moe_w4 mma kernel (SM80+, "
+                                       "VLLM_MOE_W2_MMA=1)")
+                self.kind = "mma.sync FP4"
             self.xd = torch.zeros((tcap, H), dtype=torch.bfloat16,
                                   device=self.dev)
             self.ids = torch.zeros(tcap * kcap, dtype=torch.int32,
@@ -258,6 +404,10 @@ class Helper:
             self.w = torch.zeros(tcap * kcap, dtype=torch.float32,
                                  device=self.dev)
             self.msk = torch.zeros(tcap * kcap, dtype=torch.int32,
+                                   device=self.dev)
+            self.ids_f = torch.zeros(tcap * kcap, dtype=torch.int32,
+                                     device=self.dev)
+            self.w_f = torch.zeros(tcap * kcap, dtype=torch.float32,
                                    device=self.dev)
             self.stream = torch.cuda.Stream(device=self.dev)
             self.cubit = moe_w2_cubit
@@ -331,43 +481,152 @@ class Helper:
         self.ids[:n].copy_(S.ids[i, :n], non_blocking=True)
         self.w[:n].copy_(S.w[i, :n], non_blocking=True)
         self.msk[:n].copy_(self.msk_h[i, :n], non_blocking=True)
-        on = self.msk[:n] != 0
         nl = self.nrows[i]
+        if _FRONT:
+            # HF1207h: mask/where/hmap ops -> one launch
+            _route_prep_kernel[(1,)](
+                self.ids, self.w, self.msk, self.hmap[i], self.ids_f,
+                self.w_f, n, E, nl, POOL=bool(self.pool_rows),
+                BLOCK=triton.next_power_of_2(n))
+            w, ids = self.w_f[:n].view(T, kc), self.ids_f[:n].view(T, kc)
+            if self.pool_rows:
+                y = self._forward(self.xd[:T], w, ids, self.planes[i], E,
+                                  self.noslots[i], rowmap=self.hmap[i],
+                                  nrow=nl, out=self.y_peer, li=i)
+            else:
+                y = self._forward(self.xd[:T], w, ids, self.planes[i], nl,
+                                  self.noslots[i], out=self.y_peer, li=i)
+            if y is not None:
+                self.y_h[i, :T].copy_(y, non_blocking=True)
+            return
+        on = self.msk[:n] != 0
         w = torch.where(on, self.w[:n], 0.0).view(T, kc)
         if self.pool_rows:
             # align on expert ids (moe_align takes < 1024 experts), then
             # point each block at its pool row
             ids = torch.where(on, self.ids[:n].clamp(0, E), E).view(T, kc)
             y = self._forward(self.xd[:T], w, ids, self.planes[i], E,
-                              self.noslots[i], rowmap=self.hmap[i], nrow=nl)
+                              self.noslots[i], rowmap=self.hmap[i], nrow=nl,
+                              out=self.y_peer, li=i)
         else:
             loc = self.hmap[i][self.ids[:n].clamp(0, E).long()]
             ids = torch.where(on, loc, nl).view(T, kc)
             y = self._forward(self.xd[:T], w, ids, self.planes[i], nl,
-                              self.noslots[i])
-        self.y_h[i, :T].copy_(y, non_blocking=True)
+                              self.noslots[i], out=self.y_peer, li=i)
+        if y is not None:
+            self.y_h[i, :T].copy_(y, non_blocking=True)
 
-    def _forward(self, x, w, ids, rows, E, noslot, rowmap=None, nrow=None):
+    def _prefill_launchers(self, vqm, H: int, I: int, P: int, dot: str):
+        """RG1208d: the main GPU's VQ prefill kernels on this device (32-row
+        pairs: the smem decode-once kernel when e4m3, else vqmc8), boot
+        parity-tested. -> (mblock, smem rows, smem tokens) or None (prefill
+        then runs the 4-row decode kernel)."""
+        from vllm.model_executor.layers.quantization.utils import (
+            moe_w2_cubit as cb)
+        if (os.getenv("VLLM_MOE_W2_HELPER_PREFILL", "1") != "1"
+                or os.getenv("VLLM_MOE_W2_HELPER_PREFILL_MC", "1") != "1"):
+            return None
+        try:
+            pcfg = tuple(int(v) for v in os.getenv(
+                "VLLM_MOE_W2_VQ_PREFILL_CFG", "4,2,1,4").split(","))
+            pf = vqm.make_launchers((H, I), P, cfg=pcfg, tiers=("vqmc8",),
+                                    dot=dot)
+            if dot == "e4m3" and cb._VQ_SMEM:
+                pf.update(vqm.make_launchers_smem(
+                    (H, I), P, sa64=(cb._G1 % 64 == 0 and cb._G2 % 64 == 0)))
+            worst = vqm.self_test(pf, P)
+        except Exception as e:  # noqa: BLE001 - decode kernel fallback
+            logger.warning("moe_w2 helper %s: prefill kernels unavailable "
+                           "(%s); prefill uses the decode kernel", self.dev, e)
+            return None
+        for (t, K), fn in pf.items():
+            self.fns[("w2vqs" if t == "vqs" else "w2mc4", K)] = (
+                lambda d, n_rows, pairs, stream, f=fn:
+                f(d, self.vq_tab, n_rows, pairs, stream))
+        vqs = [fn for (t, _K), fn in pf.items() if t == "vqs"]
+        self.kind += (f", prefill {'smem' if vqs else 'vqmc8'} "
+                      f"(parity {max(worst.values()):.1e})")
+        return (32, vqs[0].rows, vqs[0].mt) if vqs else (32, None, None)
+
+    def prefill_start(self, i: int, x, topk_ids, topk_weights):
+        """RG1208b: this device's experts of layer i for an eager call of
+        any size, on a side stream (fixed warm set only). The inputs cross
+        on the main GPU's stream (no P2P needed); returns y [T, H] f32 on
+        this device, for prefill_join."""
+        from vllm.utils import torch_utils
+        tls = torch_utils._current_stream_tls
+        prev = getattr(tls, "value", None)
+        if not hasattr(self, "pstream"):
+            self.pstream = torch.cuda.Stream(device=self.dev)
+        try:
+            with torch.cuda.device(self.dev), torch.cuda.stream(self.pstream):
+                xh = x.to(self.dev, non_blocking=True)
+                ids = topk_ids.to(self.dev, non_blocking=True)
+                w = topk_weights.to(self.dev, non_blocking=True).float()
+                nl = self.nrows[i]
+                loc = self.hmap[i][ids.clamp(0, self.E).long()]
+                w = torch.where(loc < nl, w, 0.0)
+                return self._forward(xh, w, loc, self.planes[i], nl,
+                                     self.noslots[i],
+                                     mb=self.pf[0] if self.pf else 4)
+        finally:
+            tls.value = prev
+
+    def prefill_join(self, y, dev):
+        """y back to the main GPU, ordered after the side stream."""
+        from vllm.utils import torch_utils
+        tls = torch_utils._current_stream_tls
+        prev = getattr(tls, "value", None)
+        try:
+            with torch.cuda.device(self.dev), torch.cuda.stream(self.pstream):
+                return y.to(dev, non_blocking=True)
+        finally:
+            tls.value = prev
+
+    def _forward(self, x, w, ids, rows, E, noslot, rowmap=None, nrow=None,
+                 out=None, li=0, mb=4):
         """Decode moe_w2 over slot-layout rows [E * slot_bytes]; routes with
         ids == E (not this engine's) are skipped. rowmap ([E + 1] i32, E ->
-        nrow): rows are pool rows [nrow * slot_bytes], looked up per block."""
+        nrow): rows are pool rows [nrow * slot_bytes], looked up per block.
+        out (fused combine): y goes to out[li] (P2P), returns None."""
         from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
             moe_align_block_size)
-        cb, H, I, kc = self.cubit, self.H, self.I, self.kcap
-        T = x.shape[0]
+        cb, H, I = self.cubit, self.H, self.I
+        # routes per token = the ids' width: kcap from the decode blocks,
+        # the model's top-k from prefill_start (RG1208b: kcap there mixed up
+        # every token index)
+        T, kc = ids.shape
+        assert x.shape[0] == T and w.shape == ids.shape
         sorted_ids, expert_blocks, num_post = moe_align_block_size(
-            ids, 4, E + 1)
+            ids, mb, E + 1)
         slots = sorted_ids.numel()
-        pairs = slots // 4
+        pairs = slots // mb
         dev = x.device
-        xq = torch.zeros((T + 1, H), dtype=torch.float8_e4m3fn, device=dev)
-        xs = torch.zeros((T + 1, H // 32), dtype=torch.float32, device=dev)
-        cb._quant_a32(x, xq[:T], xs[:T], cb._G1)
         valid = sorted_ids < T * kc
-        r = torch.where(valid, sorted_ids // kc,
-                        torch.full_like(sorted_ids, T))
-        a1 = xq.index_select(0, r)
-        as1 = xs.index_select(0, r)
+        if (_FRONT and cb._QUANT_GATHER and cb._triton_e4m3()
+                and cb._G1 == 32 and cb._A32_DIRECT):
+            # HF1207h: quantize each slot's token row straight into a1/as1
+            # (the main path's _quant_gather_kernel; filler slots -> 0)
+            from vllm.model_executor.layers.quantization.utils.fp8_utils \
+                import get_fp8_min_max
+            a1 = torch.empty((slots, H), dtype=torch.float8_e4m3fn,
+                             device=dev)
+            as1 = torch.empty((slots, H // 32), dtype=torch.float32,
+                              device=dev)
+            cb._quant_gather_kernel[(slots,)](
+                sorted_ids, x, a1, as1, T * kc, kc, H, x.stride(0), 1e-10,
+                get_fp8_min_max()[1], GROUPS=32, UE8M0=cb._A32_UE8M0,
+                num_warps=4)
+        else:
+            xq = torch.zeros((T + 1, H), dtype=torch.float8_e4m3fn,
+                             device=dev)
+            xs = torch.zeros((T + 1, H // 32), dtype=torch.float32,
+                             device=dev)
+            cb._quant_a32(x, xq[:T], xs[:T], cb._G1)
+            r = torch.where(valid, sorted_ids // kc,
+                            torch.full_like(sorted_ids, T))
+            a1 = xq.index_select(0, r)
+            as1 = xs.index_select(0, r)
         c13 = torch.empty((slots, 2 * I), dtype=torch.bfloat16, device=dev)
         act = torch.empty((slots, I), dtype=torch.bfloat16, device=dev)
         a2 = torch.empty((slots, I), dtype=torch.float8_e4m3fn, device=dev)
@@ -388,8 +647,19 @@ class Helper:
             b + o[0], b + o[1], b + o[2], b + o[3], a1.data_ptr(),
             sb, sb, sb, sb, 0, 0,
             H, (H // 32) * 4, 4 * I, I, (I // 32) * 4, 2 * H,
-            n_rows, pairs, pairs * 6, 4, BLOCK=256)
-        self.fns[("w2", H)](d[0], 2 * I, pairs, None)
+            n_rows, pairs, pairs * 6, mb, BLOCK=256)
+        tier = self.tier
+        if mb > 4:
+            # prefill pairs (mb rows): the smem kernel over merged pairs
+            # when its row tile divides both halves, else vqmc8
+            _mb, srows, smt = self.pf
+            if srows and (2 * I) % srows == 0 and H % srows == 0:
+                cb._vqs_merge(d[0:2], expert_blocks, valid, pairs, mb,
+                              smt // mb)
+                tier = "w2vqs"
+            else:
+                tier = "w2mc4"
+        self.fns[(tier, H)](d[0], 2 * I, pairs, None)
         if self.limit is None:
             torch.ops._C.silu_and_mul(act, c13)
         elif cb._SWIGLU_CLAMP_FP32:
@@ -398,7 +668,19 @@ class Helper:
             torch.ops._C.silu_and_mul_with_clamp(act, c13, self.limit, 1.0,
                                                  0.0)
         cb._quant_a32(act, a2, as2, cb._G2)
-        self.fns[("w2", I)](d[1], H, pairs, None)
+        self.fns[(tier, I)](d[1], H, pairs, None)
+        if _FUSED:
+            n = T * kc
+            inv = torch.full((n,), -1, dtype=torch.int32, device=dev)
+            _inv_kernel[(triton.cdiv(slots, 256),)](sorted_ids, inv, slots,
+                                                     n, BLOCK=256)
+            y = (None if out is not None else
+                 torch.empty((T, H), dtype=torch.float32, device=dev))
+            _combine_kernel[(T, triton.cdiv(H, 1024))](
+                c2, inv, w.reshape(-1), ids.reshape(-1),
+                out[li].data_ptr() if y is None else y.data_ptr(), H, E,
+                KC=kc, BLOCK=1024, PEER=y is None, num_warps=4)
+            return y
         route = sorted_ids.clamp(max=T * kc - 1)
         ws = w.reshape(-1)[route]
         # dummy-expert rows were never computed (garbage): drop them by

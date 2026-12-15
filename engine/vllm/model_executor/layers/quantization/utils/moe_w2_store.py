@@ -1146,6 +1146,48 @@ class PlanesFileStore:
     def hot_rows(self) -> int:
         return sum(t.shape[0] for t in self._layers.values())
 
+    def repin(self, layer_key: int, drop, order) -> tuple[int, int]:
+        """RG1208: the pinned rows of `drop` (experts a helper GPU now
+        holds; no reader asks RAM for them again) take the next experts of
+        `order` (most-routed first) that are neither pinned nor dropped,
+        read from the planes files. In place: the host rows and both row
+        maps keep their objects (the CPU engine holds their pointers).
+        Before serving only. Returns (rows freed, rows refilled)."""
+        rm, rnp = self._rowmaps[layer_key], self._rowmap_np[layer_key]
+        drop = set(drop)
+        free = []
+        for e in sorted(drop):
+            if rm[e] >= 0:
+                free.append(rm[e])
+                rm[e] = -1
+                rnp[e] = -1
+        cand = [e for e in order if rm[e] < 0 and e not in drop][:len(free)]
+        host = self._layers[layer_key]
+        mv = memoryview(host.numpy()).cast("B")
+        secs = self._secs or []
+
+        def _read(job):
+            row, ei = job
+            base = row * self.slot_bytes
+            for fd, n in zip(self._fds[layer_key], secs):
+                done = 0
+                while done < n:
+                    got = os.preadv(fd, [mv[base + done:base + n]],
+                                    ei * n + done)
+                    if got <= 0:
+                        raise IOError(f"moe_w2 planes file short read "
+                                      f"(layer {layer_key} expert {ei})")
+                    done += got
+                base += n
+
+        jobs = list(zip(free, cand))
+        for f in [self._pool.submit(_read, jb) for jb in jobs]:
+            f.result()
+        for row, ei in jobs:
+            rm[ei] = row
+            rnp[ei] = row
+        return len(free), len(jobs)
+
     def rows_for(self, pairs, scan: bool = False) -> list[torch.Tensor]:
         """Hot experts: zero-copy pinned views. Cold ones: preads of the
         four sections into the pinned stage, which the returned views alias

@@ -87,6 +87,20 @@ else
   rm -rf "$VPROBE"; die "need Python 3.12 with its venv module ($PY; e.g. apt install python3.12-venv, or pyenv install 3.12) or uv (https://docs.astral.sh/uv/)"
 fi
 rm -rf "$VPROBE"
+# Triton compiles a small C helper against Python.h at first use: a system Python 3.12 without its headers
+# (Debian/Ubuntu without python3.12-dev) installs fine but every server start then fails ("Python.h: No such file").
+# Fall back to uv's own Python 3.12, which ships them
+has_hdr() { "$1" -c 'import os, sysconfig, sys; sys.exit(not os.path.exists(os.path.join(sysconfig.get_paths()["include"], "Python.h")))' 2> /dev/null; }
+if [ "$MKVENV" = python ] && ! has_hdr "$PY"; then
+  [ -n "$UV" ] || die "$PY has no C headers (Python.h; Triton needs them): apt install python3.12-dev, or install uv"
+  MKVENV=uv; UVPY=3.12
+fi
+if [ "$MKVENV" = uv ] && [ "$UVPY" = 3.12 ]; then
+  "$UV" python install -q 3.12 > /dev/null 2>&1 || true
+  UVPY=$("$UV" python find --managed-python 3.12 2> /dev/null) || die "uv could not provide a managed Python 3.12"
+  has_hdr "$UVPY" || die "uv's Python 3.12 ($UVPY) has no C headers"
+  PYDESC="uv $("$UV" --version | cut -d' ' -f2), Python $UVPY"
+fi
 command -v g++ > /dev/null || die "g++ not found (build-essential): the CPU expert engine is compiled at first use"
 grep -qw avx2 /proc/cpuinfo || die "CPU without AVX2"
 ISA=avx2; grep -qw avx512f /proc/cpuinfo && ISA=avx512

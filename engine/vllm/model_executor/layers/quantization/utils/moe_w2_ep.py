@@ -115,7 +115,9 @@ def remap(layer_key: int, topk_weights: torch.Tensor, topk_ids: torch.Tensor,
     """-> (weights with other ranks' routes zeroed, ids with those routes
     set to the fallback, expert_map). Capture-safe (fixed shapes)."""
     emap, fb = tables(layer_key, n_experts, topk_ids.device)
-    own = emap[topk_ids.long()] >= 0
+    ids = topk_ids.long()
+    ok = (ids >= 0) & (ids < n_experts)   # padding (-1) must not wrap
+    own = ok & (emap[ids.clamp(0, n_experts - 1)] >= 0)
     w = torch.where(own, topk_weights, torch.zeros_like(topk_weights))
     i = torch.where(own, topk_ids, fb.to(topk_ids.dtype))
     return w, i, emap

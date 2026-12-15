@@ -847,6 +847,14 @@ def fp8_fp4_mqa_logits(
 
     """
     if _use_torch_fallback():
+        if q[1] is None:
+            # pre-SM90 Triton port (enabled by its init self-test)
+            from vllm.v1.attention.ops.triton_mqa_logits_dsv4 import (
+                maybe_mqa_logits_dsv4)
+            out = maybe_mqa_logits_dsv4(q[0], kv[0], kv[1], weights,
+                                        cu_seqlen_ks, cu_seqlen_ke)
+            if out is not None:
+                return out
         return _torch_fp8_mqa_logits(q, kv, weights, cu_seqlen_ks,
                                       cu_seqlen_ke, clean_logits)
     _lazy_init()

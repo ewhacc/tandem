@@ -1138,6 +1138,7 @@ inline void gemv_tokens(const uint8_t* plane, const uint8_t* sc, int K, int nb,
 
 constexpr int HDR = 16;     // i32 words per layer: 0 req seq, 1 ack seq, 2 T
 constexpr int TMAX = 32;   // = _TCAP in moe_w2_cpu.py
+constexpr int KMAX = 16;   // routes per token the job arrays hold (>= _KCAP: DS 8, Qwen3.8 top-10)
 
 inline void cpu_relax() { _mm_pause(); }
 
@@ -1415,8 +1416,8 @@ struct Engine {
         int nb = (int)u;
         for (int x : xs) {
           int p0 = ex_first[x], n = ex_first[x + 1] - p0;
-          const ActQ* a[TMAX * 8];
-          float* o[TMAX * 8];
+          const ActQ* a[TMAX * KMAX];
+          float* o[TMAX * KMAX];
           for (int i = 0; i < n; i++) {
             a[i] = &a1[tok[p0 + i]];
             o[i] = h + (size_t)(p0 + i) * N13 + nb * 16;
@@ -1430,8 +1431,8 @@ struct Engine {
       } else if (ph == 1) {
         int x = xs[u / nb13], nb = (int)(u % nb13);
         int p0 = ex_first[x], n = ex_first[x + 1] - p0;
-        const ActQ* a[TMAX * 8];
-        float* o[TMAX * 8];
+        const ActQ* a[TMAX * KMAX];
+        float* o[TMAX * KMAX];
         for (int i = 0; i < n; i++) {
           a[i] = &a1[tok[p0 + i]];
           o[i] = h + (size_t)(p0 + i) * N13 + nb * 16;
@@ -1453,11 +1454,11 @@ struct Engine {
         act_kb(hp + kb * 64, hp + I + kb * 64, limit, a2[p], kb, false, fp4);
       } else {
         int nb = (int)u;
-        float yy[TMAX][16];
+        float yy[TMAX * KMAX][16];   // pairs of one expert: one per route, not per token
         for (int x = 0; x < n_ex; x++) {
           int p0 = ex_first[x], n = ex_first[x + 1] - p0;
-          const ActQ* a[TMAX];
-          float* o[TMAX];
+          const ActQ* a[TMAX * KMAX];
+          float* o[TMAX * KMAX];
           for (int i = 0; i < n; i++) { a[i] = &a2[p0 + i]; o[i] = yy[i]; }
 #ifdef W2E_VQ
           if (vqtab)
@@ -1627,15 +1628,18 @@ struct Engine {
     volatile int32_t* hd = hdr + (size_t)key * HDR;
     T = hd[2];
     if (T > TMAX) T = TMAX;
-    // group the masked routes by expert (a token routes an expert once)
+    // group the masked routes by expert. Weight-0 routes are skipped: under EP the routes of other ranks'
+    // experts point at a fallback own expert with weight 0 (moe_w2_ep remap), so with a cold FP4 pool that
+    // expert reached the CPU once per foreign route, up to T * top_k pairs (DS1208: 63 at T 16 overflowed the
+    // phase-3 arrays sized for one route per token)
     const int R = TMAX * top_k;
-    int ex_id[TMAX * 8], cnt[TMAX * 8], rt[TMAX * 8];
+    int ex_id[TMAX * KMAX], cnt[TMAX * KMAX], rt[TMAX * KMAX];
     n_ex = 0;
     int nr = 0;
     for (int t = 0; t < T; t++)
       for (int k = 0; k < top_k; k++) {
         size_t i = (size_t)key * R + t * top_k + k;
-        if (!msk[i] || host[key] == nullptr || ids[i] < 0 || ids[i] >= n_experts)
+        if (!msk[i] || host[key] == nullptr || ids[i] < 0 || ids[i] >= n_experts || wts[i] == 0.f)
           continue;
         rt[nr++] = (int)i;
         int e = ids[i], x = 0;
@@ -1879,6 +1883,7 @@ void* w2e_create(int n_keys, const uint64_t* host, uint64_t slot_bytes,
                  int I, int top_k, int n_experts, float limit, int n_thr, void* hdr,
                  void* glob, void* ids, void* wts, void* msk, void* x,
                  void* y, const int* cpus) {
+  if (top_k < 1 || top_k > KMAX) return nullptr;
   Engine* e = new Engine();
   e->n_keys = n_keys; e->H = H; e->I = I; e->top_k = top_k;
   e->n_experts = n_experts;

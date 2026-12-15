@@ -141,36 +141,31 @@ def _dsv4_gather_k(
         data_base = page_base + tok * 576  # [BLOCK_N]
         is_nope = d_offs < D_NOPE  # [D]
 
-        # FP8-E4M3 nope bytes, decoded with integer math (portable to the
-        # Triton interpreter; the writer saturates so 0x7F/0xFF never occur).
+        # FP8-E4M3 nope bytes -> exact fp16 by two shifts (e4m3 fields e, m
+        # become fp16 fields e, m << 7: the value / 256, subnormals included;
+        # the writer saturates so 0x7F/0xFF never occur).
         nope_addr = data_base[:, None] + d_offs[None, :]
         nope_mask = valid[:, None] & is_nope[None, :]
-        b = tl.load(kv_ptr + nope_addr, mask=nope_mask, other=0).to(tl.uint32)
-        sign = (b >> 7) & 1
-        expo = ((b >> 3) & 0xF).to(tl.float32)
-        mant = (b & 0x7).to(tl.float32)
-        mag = tl.where(
-            expo == 0.0,
-            mant * 0.001953125,  # subnormal: mant/8 * 2^-6 = mant * 2^-9
-            tl.exp2(expo - 7.0) * (1.0 + mant * 0.125),
-        )
-        nope_f32 = tl.where(sign == 1, -mag, mag)
+        b = tl.load(kv_ptr + nope_addr, mask=nope_mask, other=0).to(tl.uint16)
+        nope_f32 = (((b & 0x80) << 8) | ((b & 0x7F) << 7)).to(
+            tl.float16, bitcast=True).to(tl.float32)
 
-        # UE8M0 tile scales from the page footer, gathered per column.
+        # UE8M0 tile scales from the page footer, gathered per column, built
+        # as f32 bits: 2^(s - 127) * 256 = 2^(s - 119) (exponent field s + 8).
         tile_id = tl.minimum(d_offs // QUANT_TILE, 6)
         scale_addr = (page_base[:, None] + pbs * 576 + tok[:, None] * 8 +
                       tile_id[None, :])
-        s = tl.load(kv_ptr + scale_addr, mask=nope_mask, other=127)
-        scale = tl.exp2(s.to(tl.float32) - 127.0)
+        s = tl.load(kv_ptr + scale_addr, mask=nope_mask, other=119)
+        scale = ((tl.minimum(s.to(tl.uint32), 246) + 8) << 23).to(
+            tl.float32, bitcast=True)
 
-        # BF16 rope halves -> f32 via bit assembly.
+        # BF16 rope halves: one 16-bit load per column.
         rope_col = d_offs - D_NOPE
         rope_addr = data_base[:, None] + D_NOPE + 2 * rope_col[None, :]
         rope_mask = valid[:, None] & (d_offs[None, :] >= D_NOPE)
-        lo = tl.load(kv_ptr + rope_addr, mask=rope_mask, other=0).to(tl.uint32)
-        hi = tl.load(kv_ptr + rope_addr + 1, mask=rope_mask,
-                     other=0).to(tl.uint32)
-        rope_f32 = ((hi << 24) | (lo << 16)).to(tl.float32, bitcast=True)
+        r16 = tl.load((kv_ptr + rope_addr).to(tl.pointer_type(tl.uint16)),
+                      mask=rope_mask, other=0)
+        rope_f32 = r16.to(tl.bfloat16, bitcast=True).to(tl.float32)
 
         return tl.where(is_nope[None, :], nope_f32 * scale, rope_f32)
     else:
@@ -810,8 +805,15 @@ def triton_sparse_mla_dsv4(
         sinks is not None,
     )
 
-    block_h = 16
+    # 32 heads x 8 warps per program decodes each gathered K tile once per
+    # 32 heads instead of once per 16 (MLA1212: prefill 4096 tok x 64 heads,
+    # SWA 128 + compressed 512, 1.9x on top of the cheaper decode); 64 heads
+    # do not fit 99 KiB smem. Packed caches only (a plain bf16 cache needs
+    # 112 KiB at 32 heads); the fp32-dot path keeps 16 x 16.
+    block_h = 32 if (num_heads >= 32 and not _MLA_DOT_FP32 and packed_main
+                     and (not has_extra or packed_extra)) else 16
     block_n = 16 if _MLA_DOT_FP32 else 32
+    mla_warps = 8 if block_h == 32 else 4
     hblocks = triton.cdiv(num_heads, block_h)
     k_main = idx_main.shape[-1]
     k_extra = idx_extra.shape[-1] if has_extra else 0
@@ -879,7 +881,7 @@ def triton_sparse_mla_dsv4(
             # init-time self-test validates whichever path is shipped.
             DOT_BF16=not _IS_INTERPRET and not _MLA_DOT_FP32,
             NSPLIT=nsplit,
-            num_warps=4,
+            num_warps=mla_warps,
             num_stages=1,
         )
         if nsplit > 1:
@@ -1007,6 +1009,11 @@ def sparse_mla_dsv4_torch_ref(
 
 
 def _self_test_case(device: torch.device) -> float:
+    """16 heads (16-head tile) and 64 heads (the model's, 32-head tile)."""
+    return max(_self_test_case_h(device, 16), _self_test_case_h(device, 64))
+
+
+def _self_test_case_h(device: torch.device, h: int) -> float:
     """Build and run the canonical self-test case; return worst_rel.
 
     Device-agnostic on purpose: CI executes this EXACT boot-time code
@@ -1026,7 +1033,7 @@ def _self_test_case(device: torch.device) -> float:
     # (second field hit on the 4090: the sinks tensor). The CPU tier
     # reruns this function under a bf16 ambient default to keep it true.
     torch.manual_seed(0)
-    pages, pbs, t, h = 6, 64, 4, 16
+    pages, pbs, t = 6, 64, 4
     kv_f32 = torch.randn(pages * pbs, _D, device=device,
                          dtype=torch.float32) * 2.0
     packed = pack_dsv4_reference_cache(kv_f32, pbs)
@@ -1047,9 +1054,13 @@ def _self_test_case(device: torch.device) -> float:
     sinks = torch.full((h,), -float("inf"), device=device,
                        dtype=torch.float32)
     sinks[:8] = torch.randn(8, device=device, dtype=torch.float32)
+    # 64 heads: packed SWA cache too (the model's layout, 32-head tile)
+    swa = (pack_dsv4_reference_cache(torch.randn(
+        pages * pbs, _D, device=device, dtype=torch.float32), pbs).view(
+            pages, pbs, 1, _BPT_PACKED) if h >= 32 else plain.unsqueeze(-2))
     kwargs = dict(
         query=q,
-        swa_kv_cache=plain.unsqueeze(-2),
+        swa_kv_cache=swa,
         sparse_indices=idx,
         compressed_kv_cache=packed.view(pages, pbs, 1, _BPT_PACKED),
         swa_topk_lens=lens,

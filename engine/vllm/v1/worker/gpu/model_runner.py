@@ -1627,6 +1627,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.draft_logits,
             )
             if moe_w2_shadow.enabled():
+                moe_w2_shadow.record_truth(sampler_output.sampled_token_ids,
+                                           input_batch.num_reqs)
                 moe_w2_shadow.truncate(sampler_output.num_sampled,
                                        sampler_output.num_rejected,
                                        input_batch.num_reqs)

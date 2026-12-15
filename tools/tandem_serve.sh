@@ -16,6 +16,11 @@
 #                         the FP4 pool (dynamic, warm-started from the package ranking), misses run on the CPU in FP4;
 #                         the VQ base is never read. Defaults to the single-user shape STEP_T=8 CHUNK=4096 (more VRAM
 #                         for the pool). 2x PRO 6000 + EPYC 9534, SPLIT=tp BASE_GB=73: 102-104 tok/s, same-token KL 0.0093
+#                         Routing bias is OFF here (full original precision). ROUTE_BIAS=0.3 opts in (1 PRO 6000: 16 streams
+#                         +55%, GPQA-diamond equal), but then 2+ concurrent requests no longer get the original model's
+#                         output (a warning prints at start)
+#   Qwen3.8-Flash-Next:   MODEL=<Qwen3.8-Flash-Next-FP8 checkpoint dir>: same full FP4 mode; its FP8 experts are
+#                         converted to MXFP4 at load (same-token KL 0.0166 vs FP8, GPQA-diamond equal to FP8)
 #   MODEL=<original checkpoint dir> (no Tandem block, e.g. /models/DeepSeek-V4.1-Flash-1017): checkpoint-only full
 #                         FP4 - FULL_FP4 defaults to MODEL, no VQ package at all (null base store). Engram stays FP8
 #                         from the checkpoint (~196 GiB RAM) plus ~280 GiB FP4 expert rows: a 768 GB box. RANK=<tsv>
@@ -38,10 +43,14 @@
 #                         serve (loaded from RAM over its own link; exclusive with the main GPU). dyn is the default
 #                         (rome RH5/RH6: +9%/+11% vs alt; 24 GB cards: HELPER_GB=22 fits, +30% vs one card); set
 #                         HELPER_SPLIT=slice for the fixed slice. No GPU P2P needed (data goes through pinned RAM)
+#                         Several helpers: HELPER_GPU=2,3 HELPER_GB=40,20 (a helper group, each device holds its
+#                         share; HELPER_SPLIT=alt or slice). Full FP4 + helper: the helper holds FP4 rows
+#                         (HELPER_SPLIT=slice or alt)
 #   GPU=0 PORT=8000 KV_GB=4 MAX_LEN=32768 NUM_SEQS=STEP_T/(1+k) CPU=1
 #                         (MAX_LEN is the per-request limit; the KV_GB=4 cache holds about 140k tokens shared by all
 #                         streams, so it costs no VRAM. 32768 tested on the 5090 and the 96 GB card, 131072 with KV_GB=8)
-#   THINKING=1 REASONING_EFFORT=low|high|max   chat-template defaults
+#   THINKING=1 REASONING_EFFORT=low   chat-template defaults; DeepSeek low|high|max, Qwen3.8 low|medium|xhigh
+#                         (Qwen's own default is xhigh; low scored equal or higher on GPQA-diamond in half the time)
 #   TOOLS=1               OpenAI tool calling (--enable-auto-tool-choice, deepseek_v41 tool parser) and the
 #                         thinking text in its own reasoning field (deepseek_v41 reasoning parser); 0 = both off
 #                         (PT1: tool calls, tool results, streaming, thinking on/off checked)
@@ -86,16 +95,27 @@
 #   CAR=1|0               2 GPUs: int8-compressed prefill all-reduce (default 1)
 #   AR_OVERLAP=1|0        several GPUs: overlap each prefill MoE slice's all-reduce with the next (default 1)
 #   VQ_BS=1|0             SM120 VQ modes: block-scaled VQ prefill GEMM + power-of-two activation scales (default 1)
+#   ROUTE_BIAS=0.3        VQ2 modes: decode routing leans toward GPU-resident experts as the batch grows (no bias at
+#                         one stream); 0 = off (exact routing). Full FP4: 0 by default. See the comment at the setting
+#   VQ_DECAY_S=1          VQ cache memory: expert counts halve every N seconds (default 1; was 30 before 0.3.5)
 # Extra arguments go to `vllm serve`.
 set -euo pipefail
 [ "${SPEC_N:-}" = 0 ] && unset SPEC_N   # SPEC_N=0 means no drafter (vLLM rejects num_speculative_tokens=0)
 MODEL=${MODEL:?set MODEL=<Tandem package dir> or the original checkpoint}
 [ -f "$MODEL/config.json" ] || { echo "$MODEL: no config.json" >&2; exit 2; }
 CKPT_ONLY=
+# model family: Qwen3.8-Flash-Next (model_type qwen4_exp, FP8 experts) or DeepSeek-V4.1-Flash (the default)
+FAMILY=deepseek; grep -q '"model_type": *"qwen4_exp' "$MODEL/config.json" && FAMILY=qwen
 if ! grep -q '"tandem"' "$MODEL/config.json"; then
-  # the original checkpoint: checkpoint-only full FP4 (no package)
-  grep -q '"expert_dtype": *"fp4"' "$MODEL/config.json" \
-    || { echo "$MODEL: neither a Tandem package nor an FP4-expert checkpoint" >&2; exit 2; }
+  # the original checkpoint: checkpoint-only full FP4 (no package). Qwen3.8 ships FP8 experts: they are converted
+  # to MXFP4 while staging (same-token KL 0.0166 vs the FP8 original), so there "full FP4" is near-original
+  if [ "$FAMILY" = qwen ]; then
+    grep -q '"quant_method": *"fp8"' "$MODEL/config.json" \
+      || { echo "$MODEL: Qwen checkpoint without FP8 experts" >&2; exit 2; }
+  else
+    grep -q '"expert_dtype": *"fp4"' "$MODEL/config.json" \
+      || { echo "$MODEL: neither a Tandem package nor an FP4-expert checkpoint" >&2; exit 2; }
+  fi
   FULL_FP4=${FULL_FP4:-$MODEL}
   [ "$(realpath "$FULL_FP4")" = "$(realpath "$MODEL")" ] \
     || { echo "checkpoint MODEL: FULL_FP4 must be the same checkpoint" >&2; exit 2; }
@@ -112,20 +132,33 @@ if ! grep -q '"tandem"' "$MODEL/config.json"; then
   echo "checkpoint-only full FP4: $MODEL${RANK:+ (ranking $RANK)}" >&2
 fi
 VENV=${VENV:-$HOME/.venvs/tandem}
+# DeepGEMM's JIT (SM90 kernels) takes nvcc from CUDA_HOME, else from PATH. Newer pip nvidia-cuda-nvcc wheels put
+# an nvcc into the venv's bin, which does not match the venv's CUDA headers ("CUDA compiler and CUDA toolkit headers
+# are incompatible"): point CUDA_HOME at the system toolkit before the venv goes on PATH
+if [ -z "${CUDA_HOME:-}" ]; then
+  _NV=$(command -v nvcc || true)
+  case "$_NV" in ""|"$VENV"/*) _NV= ;; esac
+  for _d in "${_NV:+$(dirname "$(dirname "$_NV")")}" /usr/local/cuda /usr/local/cuda-13.0 /usr/local/cuda-13; do
+    [ -n "$_d" ] && [ -x "$_d/bin/nvcc" ] && { export CUDA_HOME=$_d; break; }
+  done
+fi
 export PATH="$VENV/bin:$PATH"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=${GPU:-0}
 if [ -n "${HELPER_GPU:-}" ]; then
   # with GPU=0,1 (tensor parallel) every GPU process runs its own helper on HELPER_GPU over its own experts,
   # with an equal share of HELPER_GB
   HN=$(echo "${GPU:-0}" | tr ',' '\n' | grep -c .)
-  [ "$HN" -gt 1 ] && [ "${HELPER_SPLIT:-dyn}" = slice ] && { echo "HELPER_SPLIT=slice needs one main GPU" >&2; exit 2; }
-  export CUDA_VISIBLE_DEVICES=${GPU:-0},$HELPER_GPU VLLM_MOE_W2_CPU_HELPER=$HN
-  export VLLM_MOE_W2_HELPER_GB=$(awk "BEGIN{print ${HELPER_GB:-20} / $HN}") VLLM_MOE_W2_HELPER_SPLIT=${HELPER_SPLIT:-dyn}
+  [ "$HN" -gt 1 ] && [ "${HELPER_SPLIT:-dyn}" = slice ] && [ "${SPLIT:-ep}" != tp ] && { echo "HELPER_SPLIT=slice needs one main GPU" >&2; exit 2; }
+  # HELPER_GPU=2,3 HELPER_GB=40,20: a helper group (each device holds its own share of the helper experts; not dyn)
+  HG=$(echo "$HELPER_GPU" | tr ',' '\n' | grep -c .)
+  [ "$HG" -gt 1 ] && [ "${HELPER_SPLIT:-dyn}" = dyn ] && { echo "several helper GPUs: set HELPER_SPLIT=alt (or slice)" >&2; exit 2; }
+  export CUDA_VISIBLE_DEVICES=${GPU:-0},$HELPER_GPU VLLM_MOE_W2_CPU_HELPER=$(seq -s, $HN $((HN + HG - 1)))
+  export VLLM_MOE_W2_HELPER_GB=$(echo "${HELPER_GB:-20}" | awk -F, -v n=$HN '{for(i=1;i<=NF;i++) printf "%s%g", (i>1?",":""), $i/n}') VLLM_MOE_W2_HELPER_SPLIT=${HELPER_SPLIT:-dyn}
 fi
 
 # expert stores: from the package (engine side)
 export VLLM_MOE_W2_CUBIT_DIR=${CUBIT_DIR:-${VLLM_MOE_W2_CUBIT_DIR:-$(cd "$(dirname "$0")" && pwd)/cubins}}
-export VLLM_MOE_W2_KS=7168,6144,5120,4096,2304,2048,1152,1024,512
+export VLLM_MOE_W2_KS=7168,6144,5120,4096,2560,2304,2048,1280,1152,1024,640,512,320   # 2560/1280/640/320: Qwen3.8
 # several GPUs: tensor parallel, whole experts per GPU; RAM_GB is shared out per GPU process
 NGPU=$(echo "${GPU:-0}" | tr ',' '\n' | grep -c .)
 PAR=()
@@ -156,10 +189,10 @@ fi
 # (VLLM_MOE_W2_CPU_CORES; each process pins its own block). Unpinned, vLLM's threads preempt the pools' spinning
 # workers and every layer job waits for the paused one: rome 16-core 7F52, TP2 twin A6000 23.2 -> 30.3 tok/s
 # (RG1-RG9). One GPU: no effect (taking cores from vLLM cost 26.7 -> 25.0 there). One socket assumed.
-# full FP4 on several GPUs defaults to ISOLATE=1 with 16 workers per GPU (2x PRO 6000 + EPYC 9534, W1 x3 per cell, PP10:
+# full FP4 on several GPUs defaults to ISOLATE=1 with 16 workers per GPU, fewer if the cores run out (2x PRO 6000 + EPYC 9534, W1 x3 per cell, PP10:
 # 98.6 unpinned 24 -> 100.0 isolated 16; fewer workers also run cooler under sustained load). ISOLATE=0 to opt out
 if [ -n "${FULL_FP4:-}" ] && [ "$NGPU" -gt 1 ] && [ -z "${ISOLATE:-}" ]; then
-  ISOLATE=1; export VLLM_MOE_W2_CPU_THREADS=${VLLM_MOE_W2_CPU_THREADS:-16}
+  ISOLATE=1; _FF_THR=1
 fi
 ISO=()
 if [ "${ISOLATE:-0}" = 1 ] && [ "$NGPU" -gt 1 ]; then
@@ -176,6 +209,10 @@ if [ "${ISOLATE:-0}" = 1 ] && [ "$NGPU" -gt 1 ]; then
     export VLLM_MOE_W2_CPU_CORES=$(IFS=,; echo "${PA[*]:R}")
     ISO=(taskset -c "$VC")
     echo "ISOLATE: vLLM on CPUs $VC, CPU-expert pools on $VLLM_MOE_W2_CPU_CORES" >&2
+    # workers per GPU: 16, or the pool cores split evenly when fewer (24 cores, 2 GPUs: 11 each)
+    if [ -n "${_FF_THR:-}" ] && [ -z "${VLLM_MOE_W2_CPU_THREADS:-}" ]; then
+      _T=$(( (${#PA[@]} - R) / NGPU )); export VLLM_MOE_W2_CPU_THREADS=$(( _T < 16 ? _T : 16 ))
+    fi
   fi
 fi
 [ -n "${RAM_GB:-}" ] && export VLLM_TANDEM_RAM_GB=$(awk "BEGIN{print ${RAM_GB} / ${NGPU}}")
@@ -185,12 +222,24 @@ EG='{"use_thp":true}'
 # FP4 hot set: FP4_TOP unset = BASE_GB is the whole expert budget; the FP4 set gets up to half of it, at most
 # K=32 per layer (KS1/KS2: K is a straight speed/quality dial; 32 = the middle), the VQ cache the rest.
 # The pool is 0.72 GiB per K (1.025 x 40 layers x 17.9 MiB slots), each GPU holding its own experts' share.
-# Not with a helper GPU (untested), a package without the FP4 store, or cards under 64 GB: there the VQ cache is
+# Not with a helper GPU, a package without the FP4 store, or cards under 64 GB: there the VQ cache is
 # small already and the CPU pairs grow as it shrinks (twin A6000 BASE 28: K=32 -16%), so they keep FP4_TOP=0
 BASE_GB=${BASE_GB:?set BASE_GB=<GiB of GPU memory for the experts>}
 if [ -n "${FULL_FP4:-}" ]; then
   [ -f "$FULL_FP4/model.safetensors.index.json" ] || { echo "FULL_FP4=$FULL_FP4: no checkpoint index" >&2; exit 2; }
-  [ -n "${HELPER_GPU:-}" ] && { echo "FULL_FP4: no helper GPU" >&2; exit 2; }
+  # a package + FULL_FP4: the checkpoint must be the release the package was built from (its non-expert weights
+  # come from the package). DeepSeek's README title names the release (DeepSeek-V4.1-Flash-1017, -1214, ...).
+  if [ "$(realpath "$FULL_FP4")" != "$(realpath "$MODEL")" ]; then
+    _PKG_REL=$(grep -o '"ckpt_id": *"[^"]*"' "$MODEL/config.json" 2>/dev/null | grep -o -E -- '-[0-9]{4}-' | head -1 | tr -d -)
+    _CKPT_REL=$(head -20 "$FULL_FP4/README.md" 2>/dev/null | grep -o -E '^# DeepSeek-V4\.1-Flash-[0-9]{4}' | grep -o -E '[0-9]{4}$' | head -1)
+    if [ -n "$_PKG_REL" ] && [ -n "$_CKPT_REL" ] && [ "$_PKG_REL" != "$_CKPT_REL" ]; then
+      echo "FULL_FP4=$FULL_FP4 is DeepSeek-V4.1-Flash-$_CKPT_REL, but the package was built from -$_PKG_REL." >&2
+      echo "  Use the -$_PKG_REL checkpoint, or run the $_CKPT_REL checkpoint alone: MODEL=$FULL_FP4 (no package)." >&2
+      exit 2
+    fi
+  fi
+  # a helper GPU holds FP4 tier rows; HELPER_SPLIT=dyn is not supported with full FP4
+  [ -n "${HELPER_GPU:-}" ] && [ "${HELPER_SPLIT:-dyn}" = dyn ] && { echo "FULL_FP4 + helper GPU: set HELPER_SPLIT=slice (or alt)" >&2; exit 2; }
   export VLLM_MOE_W2_FP4_FULL=$FULL_FP4
   # CPU L2 prefetch of the router-lookahead's predicted CPU experts (side-branch predictor): 2x PRO 6000 + EPYC 9534
   # 84.0 -> 88.2 tok/s (PF6); VLLM_MOE_W2_CPU_PF=slice or 0 to turn it off
@@ -222,10 +271,12 @@ export VLLM_TANDEM_FP4_TOP=$FP4_TOP
 [ "$FP4_TOP" -gt 0 ] && export VLLM_MOE_W2_PREFILL_FP4=1   # prefill reads the FP4 tier too
 [ -n "${FULL_FP4:-}" ] && export VLLM_MOE_W2_PREFILL_FP4=ensure  # every prefill pair FP4-resident
 
-# VQ base: host-resident, GPU cache (decayed-frequency pool), DIRECT misses + CPU experts
+# VQ base: host-resident, GPU cache (decayed-frequency pool), DIRECT misses + CPU experts. Counts halve every
+# VQ_DECAY_S (1 s: +9% at one stream vs 30 s, flat over 0.3-1 s, no loss with mixed streams)
 export VLLM_MOE_W2_BASE_CACHE_GB=$BASE_GB
 export VLLM_MOE_W2_BASE_DIRECT=1 VLLM_MOE_W2_CPU=${CPU:-1}
-export VLLM_MOE_W2_BASE_POLICY=freq VLLM_MOE_W2_PROMO_HYST=${VQ_HYST:-1.25} VLLM_MOE_W2_DELTA_DECAY_S=${VQ_DECAY_S:-30}
+export VLLM_MOE_W2_BASE_POLICY=${VQ_POLICY:-freq} VLLM_MOE_W2_PROMO_HYST=${VQ_HYST:-1.25} VLLM_MOE_W2_DELTA_DECAY_S=${VQ_DECAY_S:-1}
+[ -n "${VQ_DECAY_STEPS:-}" ] && export VLLM_MOE_W2_DELTA_DECAY_STEPS=$VQ_DECAY_STEPS
 export VLLM_MOE_W2_FORCE_POOL=1 VLLM_MOE_W2_DELTA_PIN=1 VLLM_MOE_W2_DELTA_POLICY=need
 export VLLM_MOE_W2_REPLAY_MODE=strict VLLM_MOE_W2_BASE_MISS_TOL=0
 if [ -n "${FULL_FP4:-}" ]; then
@@ -269,11 +320,37 @@ fi
 if [ "${NGPU:-1}" = 2 ] && [ "${CAR:-1}" = 1 ]; then
   export VLLM_TANDEM_CAR=${VLLM_TANDEM_CAR:-int8}
 fi
+# full FP4 on one GPU: the pool + ~22.5 GiB (non-expert weights, prefill/decode workspace at CHUNK 16384) + KV
+# must fit, else the boot dies ~20 min in. One PRO 6000: BASE_GB 60 + KV 4 peaks at 86.3 of 95.6 GiB after a 92k
+# prompt; 70 fails. Checked only for one GPU at CHUNK 16384; BASE_CHECK=0 skips the check
+if [ -n "${FULL_FP4:-}" ] && [ "$NGPU" = 1 ] && [ "$CHUNK" -ge 16384 ] && [ "${BASE_CHECK:-1}" = 1 ] && [ -n "${GPU_MIB:-}" ]; then
+  _MAXB=$(awk -v m="$GPU_MIB" -v k="${KV_GB:-4}" 'BEGIN { printf "%.1f", m / 1024 - k - 23.5 }')
+  # BASE_GB is already the 0.25 GiB null base here; the user's value is the FP4 pool (DELTA) + that
+  _UB=$(awk "BEGIN{print ${VLLM_MOE_W2_DELTA_GB:-0} + $BASE_GB}")
+  if awk -v b="$_UB" -v x="$_MAXB" 'BEGIN { exit !(b > x) }'; then
+    echo "full FP4 on one GPU: BASE_GB=$_UB does not fit this $(( GPU_MIB / 1024 )) GiB card with KV_GB=${KV_GB:-4} (largest ~$_MAXB; the rest is weights + prefill workspace); set BASE_GB<=$_MAXB (BASE_CHECK=0 to try anyway)" >&2
+    exit 2
+  fi
+fi
 # SM89 (Ada): vLLM ranks Marlin weight-only FP8 first there; it repacks wo_a and breaks the o_proj bmm (RB2)
 [ "$GPU_CC" = 8.9 ] && export VLLM_DISABLED_KERNELS=${VLLM_DISABLED_KERNELS:-MarlinFP8ScaledMMLinearKernel,HummingFP8ScaledMMLinearKernel}
 export VLLM_MOE_W2_PREFILL_T=$STEP_T VLLM_MOE_W2_GATE=0
-export VLLM_MOE_W2_STABLE_TOPK=1 VLLM_MOE_W2_ZERO_NULL_BLOCK=1
+# TOPK_TIEFIX: prefill rows whose top-k cutoff is a tie are recomputed in column order, so a long prompt scores
+# the same every time (44k prompt, 4 runs: bit-identical; without it most prompt logprobs differ; +1% prefill)
+export VLLM_MOE_W2_STABLE_TOPK=1 VLLM_MOE_W2_ZERO_NULL_BLOCK=1 VLLM_MOE_W2_TOPK_TIEFIX=${VLLM_MOE_W2_TOPK_TIEFIX:-1}
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_USE_BREAKABLE_CUDAGRAPH=0
+# ROUTE_BIAS: decode routing nudged toward GPU-resident experts as the batch grows (none at one token per step,
+# full strength from 12): one PRO 6000, VQ2 BASE_GB 14, 16 streams 195 -> 430 tok/s at 0.3 (0.2: 378),
+# one stream unchanged, GPQA-diamond unchanged. ROUTE_BIAS=0 turns it off.
+# Full FP4 is the original model: no bias by default. ROUTE_BIAS=0.3 opts in (one PRO 6000, 16 streams 295 -> 458
+# tok/s, GPQA-diamond equal); a warning prints whenever it is on.
+_RB_DEF=0.3; [ -n "${FULL_FP4:-}" ] && _RB_DEF=0
+export VLLM_MOE_ROUTE_BIAS=${ROUTE_BIAS:-${VLLM_MOE_ROUTE_BIAS:-$_RB_DEF}}
+export VLLM_MOE_ROUTE_BIAS_CTL=${VLLM_MOE_ROUTE_BIAS_CTL:-batch:1:12}
+if [ -n "${FULL_FP4:-}" ] && awk "BEGIN { exit !($VLLM_MOE_ROUTE_BIAS > 0) }"; then
+  echo "WARNING: full FP4 with routing bias $VLLM_MOE_ROUTE_BIAS: at 2+ concurrent requests routing favors GPU-resident" >&2
+  echo "WARNING: experts, so outputs are NOT the original model's (1 request: unchanged). ROUTE_BIAS=0 for original routing." >&2
+fi
 export VLLM_ENGINE_READY_TIMEOUT_S=2400
 
 # status panel (vllm/entrypoints/serve/middleware/tandem_panel.py); the engine
@@ -294,19 +371,41 @@ fi
 
 # decode graphs cover up to STEP_T tokens per step (PREFILL_T); a DSpark verify step is (1+k) tokens per sequence
 NUM_SEQS=${NUM_SEQS:-$(( STEP_T / (1 + ${SPEC_N:-0}) ))}
+# Qwen3.8 is hybrid (linear-attention state + 1568-token attention pages per request): the KV budget caps how
+# many requests run at once well before its token count does, about 0.25 GiB per concurrent request (KV_GB=2 ran
+# 8 of 16 at once, the rest waited ~30 s for their first token; KV_GB=4 ran all 16)
+if [ "$FAMILY" = qwen ] && awk -v k="${KV_GB:-4}" -v n="$NUM_SEQS" 'BEGIN { exit !(k * 4 < n) }'; then
+  echo "WARNING: KV_GB=${KV_GB:-4} runs only about $(awk -v k="${KV_GB:-4}" 'BEGIN { printf "%d", k * 4 }') Qwen requests at once (NUM_SEQS=$NUM_SEQS); later ones queue. Use KV_GB>=$(awk -v n="$NUM_SEQS" 'BEGIN { printf "%g", n / 4 }')" >&2
+fi
 CAP=$(for n in 1 2 3 4 5 6 8 12 16 24 32 48 64; do if [ "$n" -le "$STEP_T" ]; then echo -n "$n,"; fi; done)
 CAP="[${CAP%,}]"
 
+TK=thinking; [ "$FAMILY" = qwen ] && TK=enable_thinking
+if [ "$FAMILY" = qwen ] && [ "${THINKING:-1}" = 1 ]; then
+  case "${REASONING_EFFORT:-low}" in low|medium|xhigh) ;; *)
+    echo "ERROR: Qwen3.8 REASONING_EFFORT must be low, medium or xhigh (got ${REASONING_EFFORT})" >&2; exit 2;; esac
+fi
 if [ "${THINKING:-1}" = 1 ]; then
-  CT="{\"thinking\":true,\"reasoning_effort\":\"${REASONING_EFFORT:-low}\"}"
+  CT="{\"$TK\":true,\"reasoning_effort\":\"${REASONING_EFFORT:-low}\"}"
 else
-  CT='{"thinking":false}'
+  CT="{\"$TK\":false}"
 fi
 TOOL_ARGS=()
-[ "${TOOLS:-1}" = 1 ] && TOOL_ARGS=(--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41)
-exec "${ISO[@]}" vllm serve "$MODEL" --served-model-name "${SERVED_NAME:-deepseek-v4-flash}" --trust-remote-code \
-  --tokenizer-mode deepseek_v41 --limit-mm-per-prompt "{\"image\":${IMAGES:-0}}" --engram-config "$EG" \
-  --kv-cache-dtype fp8 --max-model-len "${MAX_LEN:-32768}" \
+if [ "$FAMILY" = qwen ]; then
+  # Qwen3.8: reasoning parser only; tool calling opt-in (QWEN_TOOL_PARSER=qwen3_xml or qwen3_coder, not yet checked)
+  FAM_ARGS=(--limit-mm-per-prompt "{\"image\":${IMAGES:-0},\"video\":0}" --engram-config "$EG")
+  [ "${TOOLS:-1}" = 1 ] && TOOL_ARGS=(--reasoning-parser qwen3)
+  [ -n "${QWEN_TOOL_PARSER:-}" ] && TOOL_ARGS+=(--enable-auto-tool-choice --tool-call-parser "$QWEN_TOOL_PARSER")
+  # KV in the model's dtype (BF16); KV_DTYPE=fp8 for more context
+  KVD=${KV_DTYPE:-auto}; SN=${SERVED_NAME:-qwen3.8-flash-next}
+else
+  FAM_ARGS=(--tokenizer-mode deepseek_v41 --limit-mm-per-prompt "{\"image\":${IMAGES:-0}}" --engram-config "$EG")
+  [ "${TOOLS:-1}" = 1 ] && TOOL_ARGS=(--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41)
+  KVD=${KV_DTYPE:-fp8}; SN=${SERVED_NAME:-deepseek-v4-flash}
+fi
+exec "${ISO[@]}" vllm serve "$MODEL" --served-model-name "$SN" --trust-remote-code \
+  "${FAM_ARGS[@]}" \
+  --kv-cache-dtype "$KVD" --max-model-len "${MAX_LEN:-32768}" \
   --kv-cache-memory-bytes "$(awk -v g="${KV_GB:-4}" 'BEGIN { printf "%d", g * 1073741824 }')" --gpu-memory-utilization "${GPU_UTIL:-0.97}" \
   --max-num-batched-tokens "$CHUNK" --max-num-seqs "$NUM_SEQS" --no-scheduler-reserve-full-isl \
   --default-chat-template-kwargs "$CT" "${TOOL_ARGS[@]}" "${PAR[@]}" \

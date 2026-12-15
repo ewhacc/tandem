@@ -34,6 +34,8 @@ import time
 
 import torch
 
+from vllm.triton_utils import tl, triton
+
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils import moe_w2_anchor
 
@@ -62,6 +64,12 @@ _PF_ROUTES = int(os.getenv("VLLM_MOE_W2_PREFILL_PREFETCH_ROUTES", "8192"))
 # The decay exponent scales with the actual elapsed time, so irregular pass
 # spacing keeps the same half-life.
 _DECAY_EVERY_S = max(float(os.getenv("VLLM_MOE_W2_DELTA_DECAY_S", "5")), 0.1)
+# VLLM_MOE_W2_DELTA_DECAY_STEPS=N (> 0): the counts halve every N executed steps
+# instead of every DECAY_S seconds, so the cache memory means the same on fast
+# and slow boxes (CP1206: the best memory is ~64-256 decode tokens). While no
+# step runs for DECAY_S, the time decay still applies (idle fading between
+# conversations).
+_DECAY_STEPS = float(os.getenv("VLLM_MOE_W2_DELTA_DECAY_STEPS", "0"))
 _POOL_HEAT_EVERY_S = max(
     float(os.getenv("VLLM_MOE_W2_POOL_HEAT_EVERY_S", "10")), 1.0)
 # Minimum spacing between manager passes. The manager is event-driven (one
@@ -483,6 +491,8 @@ class DeltaTier:
         self._guard_cooldown_until = 0
         # per-step KPI counters (window + cumulative), fed by kpi_step()
         self._kpi_steps = 0
+        self._steps_total = 0          # executed steps, never reset (step decay)
+        self._decay_step_mark = 0
         self._kpi_miss_pairs = 0
         self._kpi_replays = 0
         self._kpi_c_steps = 0
@@ -989,7 +999,14 @@ class DeltaTier:
                                 if float(self._freq[li, ei]) > bar]
                 self._promote_batch(cand[:_PROMOTE_PER_TICK])
             now = time.monotonic()
-            if now - self._last_decay_t >= _DECAY_EVERY_S:
+            ds = self._steps_total - self._decay_step_mark
+            if _DECAY_STEPS > 0 and ds > 0:
+                f = _DECAY ** (ds / _DECAY_STEPS)
+                self._freq *= f
+                self._need *= f
+                self._decay_step_mark += ds
+                self._last_decay_t = now
+            elif now - self._last_decay_t >= _DECAY_EVERY_S:
                 # exponent scales with real elapsed time, so the half-life is
                 # invariant to pass spacing (step-driven passes are irregular)
                 f = _DECAY ** ((now - self._last_decay_t) / _DECAY_EVERY_S)
@@ -1710,6 +1727,32 @@ class DeltaTier:
             return 0
         return t.data_ptr()
 
+    def warm_all_if_fits(self) -> bool:
+        """Full FP4 (CZ1214): when the pool has a slot for every own expert
+        of every staged layer, fetch them all now (before capture) and report
+        whether every one is resident. True means no decode route can miss,
+        so the CPU expert path has nothing to do (moe_w2_cpu.arm skips it:
+        its per-layer launches and the hint predictor cost ~3% of a b1 step).
+        Best-effort: False on any shortfall (the CPU path is armed then)."""
+        from vllm.model_executor.layers.quantization.utils import moe_w2_ep
+        if self._frozen or not self._store:
+            return False
+        E = self._mirror.shape[1]
+        own = [e for e in range(E) if moe_w2_ep.local(e)]
+        pairs = [(li, e) for li in range(self._mirror.shape[0])
+                 if li in self._store for e in own]
+        if not pairs or len(pairs) > self.n_slots:
+            return False
+        for i in range(0, len(pairs), 256):
+            self.prefetch_pairs(pairs[i:i + 256])
+        li_t = torch.tensor([p[0] for p in pairs], dtype=torch.long)
+        e_t = torch.tensor([p[1] for p in pairs], dtype=torch.long)
+        n_res = int((self._mirror[li_t, e_t] >= 0).sum())
+        logger.info("moe_w2 [%s] full FP4 pool holds every own expert: %d / "
+                    "%d resident (%d slots)", self._tag, n_res, len(pairs),
+                    self.n_slots)
+        return n_res == len(pairs)
+
     def _warm_from_ranking(self) -> int:
         """Full FP4: fill ~95% of the (dynamic) pool before capture with the
         experts the package ranking routes most (calibration counts, across
@@ -2382,6 +2425,7 @@ class DeltaTier:
                     main.wait_event(done)
         n_routes = ids.numel()   # before the dedup (staging gate)
         ids = ids.unique().long()
+        ids = ids[(ids >= 0) & (ids < self.E)]   # padding (-1) would wrap
         mark_seen(self.seen[layer_key], ids.to(self.dev))
         # ONE DtoH for the whole call (perf, 2026-07-30): the profiler put
         # the old shape at 2 events + 2 D2H copies per layer per prefill
@@ -2556,6 +2600,7 @@ class DeltaTier:
             moe_w2_metrics)
         moe_w2_metrics.on_base_step(miss_pairs, replayed)
         self._kpi_steps += 1
+        self._steps_total += 1
         self._kpi_miss_pairs += miss_pairs
         self._kpi_replays += int(replayed)
         self._kpi_c_steps += 1
@@ -2833,6 +2878,30 @@ class DeltaTier:
             self._cap_frames = []
 
 
+@triton.jit
+def _mark_seen_kernel(ids_ptr, seen_ptr, n_ids, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    e = tl.load(ids_ptr + i, mask=i < n_ids, other=-1)
+    tl.store(seen_ptr + e, tl.full(e.shape, 1, seen_ptr.dtype.element_ty),
+             mask=(i < n_ids) & (e >= 0) & (e < n))
+
+
+def _mark_seen_bin(seen_row, ids):
+    m = ids.numel()
+    if m == 0:
+        return
+    if not ids.is_cuda or not seen_row.is_contiguous():
+        ok = ids[(ids >= 0) & (ids < seen_row.shape[0])]
+        seen_row.index_fill_(0, ok, 1)
+        return
+    ids = ids.reshape(-1)
+    if not ids.is_contiguous():
+        ids = ids.contiguous()
+    blk = 256 if m <= 256 else 1024
+    _mark_seen_kernel[(triton.cdiv(m, blk),)](ids, seen_row, m,
+                                              seen_row.shape[0], BLOCK=blk)
+
+
 def mark_seen(seen_row, ids):
     """Record routed experts into a layer's seen row from the forward. Token
     COUNTS when observability is on (token-weighted hit-rate / capture), else a
@@ -2844,7 +2913,11 @@ def mark_seen(seen_row, ids):
         ok = (ids >= 0) & (ids < n)
         seen_row.index_add_(0, ids.clamp(0, n - 1), ok.to(seen_row.dtype))
     else:
-        seen_row.index_fill_(0, ids, 1)
+        # padded / invalid rows can carry -1: index_fill would wrap it to the
+        # last expert (EP: another rank's -> "foreign expert row" assert,
+        # QD1213 Qwen3.8 TP2). One masked-store launch, like the index_fill
+        # it replaces (a torch mask + scatter was 5 kernels/call: PQ1213)
+        _mark_seen_bin(seen_row, ids)
 
 
 # P10: promotion ranking mode. "step_w" (default since the [O] 07-31
@@ -2863,7 +2936,11 @@ STEP_W = _RANK_MODE == "step_w"
 def mark_seen_w(w_row, ids, weights):
     """Scatter the window's max routing weight per expert (P10, step_w mode).
     In-place amax on a persistent buffer, fixed shapes — capture-safe."""
-    w_row.scatter_reduce_(0, ids, weights, reduce="amax", include_self=True)
+    n = w_row.shape[0]
+    ok = (ids >= 0) & (ids < n)
+    w_row.scatter_reduce_(0, ids.clamp(0, n - 1),
+                          torch.where(ok, weights, torch.zeros_like(weights)),
+                          reduce="amax", include_self=True)
 
 
 _TIER: DeltaTier | None = None

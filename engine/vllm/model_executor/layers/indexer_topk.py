@@ -36,6 +36,177 @@ def _sort_topk_inplace(topk_indices: torch.Tensor) -> None:
     srt = keyed.sort(dim=-1).values
     topk_indices.copy_(torch.where(srt == big, IDX_OOB_FILL_VALUE, srt))
 
+# moe_w2 diagnostic (VLLM_MOE_W2_TOPK_TIESTAT=1, TK1204): the radix top-k
+# kernels place keys that tie at the k-th value with atomics, so the SELECTED
+# SET (not only the order) changes run to run. The indexer logit is a sum of
+# weighted ReLU terms, so a row with fewer than k positive candidates puts its
+# cutoff inside a block of exact zeros. Counts per path (0 prefill, 1 decode):
+# rows, rows longer than k, rows whose cutoff falls in tied zeros. GPU-side,
+# graph-safe; the runner logs it (tie_stat_report).
+_TIESTAT = os.getenv("VLLM_MOE_W2_TOPK_TIESTAT", "0") == "1"
+_TIE_COUNTS: torch.Tensor | None = None
+
+
+def tie_stat(logits: torch.Tensor, row_start: torch.Tensor,
+             row_end: torch.Tensor, k: int, path: int) -> None:
+    global _TIE_COUNTS
+    if _TIE_COUNTS is None:
+        if torch.cuda.is_current_stream_capturing():
+            return
+        _TIE_COUNTS = torch.zeros(2, 3, dtype=torch.int64, device=logits.device)
+    cols = torch.arange(logits.shape[1], device=logits.device)
+    valid = (cols.unsqueeze(0) >= row_start.unsqueeze(1)) & (
+        cols.unsqueeze(0) < row_end.unsqueeze(1))
+    n_len = valid.sum(1)
+    n_pos = (valid & (logits > 0)).sum(1)
+    n_zero = (valid & (logits == 0)).sum(1)
+    long_ = n_len > k
+    tied = long_ & (n_pos < k) & (n_pos + n_zero > k)
+    upd = torch.stack([torch.ones_like(n_len).sum(), long_.sum(), tied.sum()])
+    _TIE_COUNTS[path].add_(upd)
+
+
+# VLLM_MOE_W2_TOPK_TIEFIX=1 (prefill; eager, so a data-dependent row subset
+# is fine): after the CUDA top-k, rows whose k-th value is tied (more valid
+# elements equal it than were selected: ReLU zeros, or equal positive scores
+# of repeated text) are
+# recomputed with a stable sort (ties to the lowest column), so the
+# selected SET is the same on every run (TK1205: a value perturbation alone
+# does not survive the 16-bit histogram path of rows <= 8192). With
+# VLLM_MOE_W2_STABLE_TOPK the prefill rows are also sorted (fixed order).
+_TIEFIX = os.getenv("VLLM_MOE_W2_TOPK_TIEFIX", "0") == "1"
+
+
+# Row chunk bound for the tie check: the masks below are rows x columns, so
+# a whole 16k-row prefill chunk at long context took several GiB of temporaries
+# and ran out of memory at boot when the FP4 pool filled the GPU (PB1209:
+# BASE_GB=73 TP2, 768 MiB short in the warmup). Chunking keeps the result the
+# same (rows are independent) with ~64M elements per mask.
+_TIEFIX_CHUNK_ELEMS = int(os.getenv("VLLM_MOE_W2_TOPK_TIEFIX_CHUNK", str(1 << 26)))
+
+
+def _tie_fix_rows(logits: torch.Tensor, row_start: torch.Tensor,
+                  row_end: torch.Tensor, out: torch.Tensor, k: int) -> None:
+    n = out.shape[0]
+    cols = torch.arange(logits.shape[1], device=logits.device)
+    valid = (cols.unsqueeze(0) >= row_start[:n].unsqueeze(1)) & (
+        cols.unsqueeze(0) < row_end[:n].unsqueeze(1))
+    lg = logits[:n]
+    # k-th value = the smallest selected score (the kernel's own output);
+    # a row is ambiguous when more valid elements equal it than were taken,
+    # whatever the value (exact zeros of the ReLU, or equal positive scores
+    # of repeated text: llama-moe's check)
+    sel = out >= 0
+    absi = (out.long() + row_start[:n].unsqueeze(1).long()).clamp(0, lg.shape[1] - 1)
+    sv = torch.where(sel, lg.gather(1, absi), torch.full_like(lg[:, :1], float("inf")))
+    kth = sv.min(1).values
+    full = sel.sum(1) == k
+    n_eq = (valid & (lg == kth.unsqueeze(1))).sum(1)
+    n_eq_sel = (sel & (sv == kth.unsqueeze(1))).sum(1)
+    tied = full & (n_eq > n_eq_sel)
+    rows = tied.nonzero().flatten()
+    if rows.numel():
+        v = lg[rows].masked_fill(~valid[rows], float("-inf"))
+        # stable sort: equal scores keep column order, so ties go to the
+        # lowest columns, the same on every run
+        idx = v.sort(dim=1, descending=True, stable=True).indices[:, :k]
+        idx = idx - row_start[rows].unsqueeze(1)
+        out[rows] = idx.to(out.dtype)
+
+
+# Triton path (default; VLLM_MOE_W2_TOPK_TIEFIX_IMPL=torch keeps the chunked
+# torch version): one program per row reads the row once to count the
+# elements equal to the k-th selected value; a tied row is rewritten in a
+# second pass as {score > kth} + the lowest-column ties, the same set as the
+# torch version's stable sort, without the sort or rows x columns masks
+# (the torch version cost ~5% of VQ2 prefill at 31k-92k, PB1209b).
+_TIEFIX_IMPL = os.getenv("VLLM_MOE_W2_TOPK_TIEFIX_IMPL", "triton")
+_tie_fix_kernel = None
+
+
+def _get_tie_fix_kernel():
+    global _tie_fix_kernel
+    if _tie_fix_kernel is not None:
+        return _tie_fix_kernel
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _kern(lg_ptr, lg_stride, rs_ptr, re_ptr, out_ptr, out_stride, n_cols,
+              k, KB: tl.constexpr, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        rs = tl.load(rs_ptr + row).to(tl.int64)
+        re = tl.load(re_ptr + row).to(tl.int64)
+        lrow = lg_ptr + row.to(tl.int64) * lg_stride
+        orow = out_ptr + row.to(tl.int64) * out_stride
+        j = tl.arange(0, KB)
+        o = tl.load(orow + j, mask=j < k, other=-1)
+        sel = o >= 0
+        n_sel = tl.sum(sel.to(tl.int32), axis=0)
+        absi = tl.minimum(tl.maximum(o.to(tl.int64) + rs, 0), n_cols - 1)
+        sv = tl.where(sel, tl.load(lrow + absi, mask=sel, other=0.0).to(tl.float32),
+                      float("inf"))
+        kth = tl.min(sv, axis=0)
+        n_eq_sel = tl.sum((sel & (sv == kth)).to(tl.int32), axis=0)
+        if n_sel == k:
+            cb = tl.arange(0, BLOCK)
+            n_eq = tl.zeros((), tl.int32)
+            for c0 in range(rs, re, BLOCK):
+                c = c0 + cb
+                x = tl.load(lrow + c, mask=c < re, other=float("-inf")).to(tl.float32)
+                n_eq += tl.sum(((x == kth) & (c < re)).to(tl.int32), axis=0)
+            if n_eq > n_eq_sel:
+                pos = tl.zeros((), tl.int32)
+                eq_seen = tl.zeros((), tl.int32)
+                for c0 in range(rs, re, BLOCK):
+                    c = c0 + cb
+                    m = c < re
+                    x = tl.load(lrow + c, mask=m, other=float("-inf")).to(tl.float32)
+                    gt = m & (x > kth)
+                    eq = m & (x == kth)
+                    eqi = eq.to(tl.int32)
+                    take = gt | (eq & (eq_seen + tl.cumsum(eqi, axis=0) <= n_eq_sel))
+                    ti = take.to(tl.int32)
+                    wpos = pos + tl.cumsum(ti, axis=0) - 1
+                    tl.store(orow + wpos, (c - rs).to(o.dtype), mask=take & (wpos < k))
+                    pos += tl.sum(ti, axis=0)
+                    eq_seen += tl.sum(eqi, axis=0)
+
+    _tie_fix_kernel = _kern
+    return _kern
+
+
+def tie_fix_prefill(logits: torch.Tensor, row_start: torch.Tensor,
+                    row_end: torch.Tensor, out: torch.Tensor, k: int) -> None:
+    n = out.shape[0]
+    if (_TIEFIX_IMPL == "triton" and n > 0 and logits.is_cuda
+            and logits.stride(1) == 1 and out.stride(1) == 1):
+        import triton
+        _get_tie_fix_kernel()[(n,)](
+            logits, logits.stride(0), row_start, row_end, out, out.stride(0),
+            logits.shape[1], k, KB=triton.next_power_of_2(max(k, 16)),
+            BLOCK=2048, num_warps=8)
+        if _STABLE_TOPK:
+            _sort_topk_inplace(out)
+        return
+    step = max(1, _TIEFIX_CHUNK_ELEMS // max(1, logits.shape[1]))
+    for r0 in range(0, n, step):
+        r1 = min(n, r0 + step)
+        _tie_fix_rows(logits[r0:r1], row_start[r0:r1], row_end[r0:r1],
+                      out[r0:r1], k)
+    if _STABLE_TOPK:
+        _sort_topk_inplace(out)
+
+
+def tie_stat_report() -> str:
+    if _TIE_COUNTS is None:
+        return ""
+    c = _TIE_COUNTS.tolist()
+    return ("top-k tie rows (cutoff inside tied zeros): prefill %d of %d long "
+            "rows (%d rows), decode %d of %d long rows (%d rows)"
+            % (c[0][2], c[0][1], c[0][0], c[1][2], c[1][1], c[1][0]))
+
+
 # ---------------------------------------------------------------------------
 # DeepSelect (vllm._deepselect_C)
 # ---------------------------------------------------------------------------
@@ -303,6 +474,9 @@ class SparseIndexerTopk(torch.nn.Module):
         """Run the resolved decode top-k implementation, writing into
         topk_indices (int32, -1 fill for rows shorter than topk_tokens)."""
         backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])
+        if _TIESTAT:
+            _ends = self._row_ends(seq_lens, next_n, logits.shape[0])
+            tie_stat(logits, torch.zeros_like(_ends), _ends, topk_tokens, 1)
         if backend == "deep_select":
             row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
             deep_select_topk(logits, topk_tokens, end=row_ends, output_idx=topk_indices)
