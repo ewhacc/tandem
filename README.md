@@ -24,8 +24,9 @@ Every table names the mode it ran. On 64 GB+ cards the VQ2 rows set `FP4_TOP=0`,
 VQ2+FP4. VQ2+FP4 at K=32 runs about 14% slower than VQ2 at one stream (KL 0.121 instead of 0.152).
 
 New in 0.4.0: **DeepSeek-V4.1-Flash-1214** (DeepSeek's 2026-12-14 update) runs in full FP4 straight from its
-checkpoint, KL 0.0067 to stock vLLM, with better GPQA than 1017 (see [Full FP4](#full-fp4-native-quality)); the VQ2
-package is still built from 1017. A prompt-injection fix for DeepSeek: text that spells a control token in a user
+checkpoint, KL 0.0067 to stock vLLM, with better GPQA than 1017 (see [Full FP4](#full-fp4-native-quality)). Since
+2026-12-17 there is also a 1214 VQ2 package, `ewhacc/DeepSeek-V4.1-Flash-1214-Tandem-VQ2` (KL 0.147 VQ2, 0.109 at K=32,
+both to the 1214 checkpoint; the 1017 package: 0.152 / 0.122). A prompt-injection fix for DeepSeek: text that spells a control token in a user
 message or tool result is no longer turned into that token. **Qwen3.8-Flash-Next** in full FP4, straight from the official FP8 checkpoint (no package): GPQA-diamond
 equal to FP8 and, on two RTX PRO 6000, the same one-stream speed as stock vLLM FP8 with faster batches (see
 [Qwen3.8-Flash-Next](#qwen38-flash-next)). For DeepSeek-V4.1: many streams run much faster on VQ2 (routing leans
@@ -119,6 +120,7 @@ git clone https://github.com/ewhacc/tandem && cd tandem
 tools/install_tandem.sh --check          # prerequisites only
 tools/install_tandem.sh                  # venv at ~/.venvs/tandem (stock vllm==0.31.0 wheel + Tandem files)
 hf download ewhacc/DeepSeek-V4.1-Flash-1017-Tandem-VQ2 --local-dir ~/models/v41-tandem
+# or the 1214 package (same format and launcher options): ewhacc/DeepSeek-V4.1-Flash-1214-Tandem-VQ2
 ```
 
 The installer writes the launcher `~/.venvs/tandem/bin/tandem-serve` and links it as `~/.local/bin/tandem-serve`,
@@ -190,8 +192,8 @@ ENGRAM=files`):
 
 Paired per question, 1214 gained 26 and lost 2 over the two runs (exact McNemar p < 0.001 and 0.039); part of it is
 that 1214 answers about 22% shorter and runs out of tokens less often. Parallel tool calls (several calls in one turn,
-1214's headline change) work through the launcher's tool parser on both. The 2-bit VQ2 package is built from 1017,
-so `FULL_FP4=` with the package must be the 1017 checkpoint (the launcher refuses a 1214 checkpoint there).
+1214's headline change) work through the launcher's tool parser on both. `FULL_FP4=` with a VQ2 package must be the
+checkpoint it was built from (1017 package + 1017 checkpoint, 1214 package + 1214 checkpoint); the launcher refuses a mix.
 
 ```bash
 # the Tandem package + the original checkpoint (experts staged from the checkpoint at boot)
@@ -427,7 +429,8 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
-| DeepSeek-V4.1-Flash-1214, original FP4 checkpoint | supported, full FP4 checkpoint only (a 1214 VQ2 package is planned) |
+| DeepSeek-V4.1-Flash-1214, Tandem VQ2 package | supported (package released 2026-12-17, no engine change) |
+| DeepSeek-V4.1-Flash-1214, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the 1214 package) |
 | DeepSeek-V4-Flash | runs on the engine with plain 2-bit experts; not packaged or validated |
 | Qwen3.8-Flash-Next, official FP8 checkpoint | supported, full FP4 (experts converted to MXFP4 at load; no package) |
 | other MoE models | planned; each needs its own quality check |
