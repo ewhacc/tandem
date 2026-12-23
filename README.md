@@ -248,7 +248,7 @@ tandem-serve MODEL=~/models/Qwen3.8-Flash-Next-FP8 BASE_GB=8 ENGRAM=files STEP_T
   cache has room for all of them, the engine loads every expert at boot, checks each one, and runs without the CPU.
 - `ENGRAM=files`: Qwen's per-layer n-gram tables are read from the checkpoint files instead of being pinned. Host RAM
   then stays about 65–70 GiB in every shape below, so a 128 GB box is enough.
-- `STEP_T=16` serves up to 16 streams (full FP4 defaults to 8).
+- `STEP_T=16` serves up to 16 streams (the default is 32 on cards with 48 GB or more; see the KV limit below).
 - KV: Qwen3.8 is a hybrid model (linear-attention state plus attention pages per request), so the KV budget caps how
   many requests run at once long before its token count does: about 0.25 GiB per concurrent request. `KV_GB=4` (the
   default) runs 16; with `KV_GB=2` only 8 run and the rest wait. The launcher warns when `KV_GB` is too small for
@@ -460,6 +460,13 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   SM120's block-scaled MMA (`mma_traits_sm120.hpp`), used by our own VQ prefill kernel (0.3.2).
 - **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
   router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes since 0.4.0
+
+- **Full FP4 serves up to 32 streams by default** (was 8; more requests waited in the queue), on cards with 48 GB or more
+  and without the drafter. Two RTX PRO 6000 (`SPLIT=tp BASE_GB=73`), 32 requests of 1,024 tokens, all tokens / wall time:
+  424 → 741 tok/s. One stream is unchanged. It takes about 0.5 GiB more GPU memory, and each stream is slower when many
+  run at once. `STEP_T=8` restores the old limit.
 
 ## Changes in 0.4.0
 

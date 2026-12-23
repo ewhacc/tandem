@@ -14,8 +14,9 @@
 #   FULL_FP4=<dir>        native-quality mode: every expert in FP4, staged from the original checkpoint at <dir>
 #                         (e.g. /models/DeepSeek-V4.1-Flash-1017; ~280 GiB pinned RAM, the VQ planes are not loaded). BASE_GB is
 #                         the FP4 pool (dynamic, warm-started from the package ranking), misses run on the CPU in FP4;
-#                         the VQ base is never read. Defaults to the single-user shape STEP_T=8 CHUNK=4096 (more VRAM
-#                         for the pool). 2x PRO 6000 + EPYC 9534, SPLIT=tp BASE_GB=73: 102-104 tok/s, same-token KL 0.0093
+#                         the VQ base is never read. Up to 32 streams by default, like VQ2
+#                         (STEP_T=8: up to 8 streams, saves ~0.5 GiB of GPU memory).
+#                         2x PRO 6000 + EPYC 9534, SPLIT=tp BASE_GB=73: 102-104 tok/s, same-token KL 0.0093
 #                         Routing bias is OFF here (full original precision). ROUTE_BIAS=0.3 opts in (1 PRO 6000: 16 streams
 #                         +55%, GPQA-diamond equal), but then 2+ concurrent requests no longer get the original model's
 #                         output (a warning prints at start)
@@ -251,7 +252,7 @@ if [ -n "${FULL_FP4:-}" ]; then
   export VLLM_MOE_W2_DELTA_GB=$(awk "BEGIN{print $BASE_GB - $NB}")
   # 16k-token prompt chunks on 90 GB+ cards (2x PRO 6000, 92k prompt: 74 -> 35 s; 32k chunks run out of memory)
   _M=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${GPU%%,*}" 2>/dev/null | head -1 || true)
-  FP4_TOP=0 BASE_GB=$NB STEP_T=${STEP_T:-8} CHUNK=${CHUNK:-$([ "${_M:-0}" -ge 90000 ] && echo 16384 || echo 4096)}
+  FP4_TOP=0 BASE_GB=$NB CHUNK=${CHUNK:-$([ "${_M:-0}" -ge 90000 ] && echo 16384 || echo 4096)}
   echo "full FP4: FP4 pool $VLLM_MOE_W2_DELTA_GB GiB per GPU from $FULL_FP4" >&2
 fi
 if [ -z "${FP4_TOP:-}" ]; then
