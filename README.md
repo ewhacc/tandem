@@ -143,18 +143,23 @@ tandem-serve MODEL=~/models/v41-1214-tandem FULL_FP4=~/models/v41-1214 GPU=0 HEL
 tandem-serve MODEL=~/models/v41-1214-tandem FULL_FP4=~/models/v41-1214 GPU=0 HELPER_AMD=0,1 RAM_COPY=0
 ```
 
-DeepSeek-V4.1-Flash-1214, full FP4, greedy, no drafter. Decode tok/s, all streams together, mean of two server runs
-(`RAM_COPY=0`: four):
+DeepSeek-V4.1-Flash-1214, full FP4, greedy, no drafter. Decode tok/s, all streams together, mean of two server runs,
+with fans blowing on the DIMMs:
 
 | | 1 stream | 8 | 16 | 64 | KL | engine RAM |
 |---|---|---|---|---|---|---|
-| no helper (`BASE_GB=65.5 STEP_T=64`) | **79** | 316 | 391 | 331 | 0.0072 | 369 GiB |
-| two V620 | 75 | **323** | **449** | **486** | 0.0068 | 369 GiB |
-| two V620, `RAM_COPY=0` | 67 | 287 | 370 | 341 | 0.0070 | 177 GiB + 84 GiB of Engram file cache |
+| no helper (`BASE_GB=65.5 STEP_T=64`) | **79** | **325** | 372 | 573 | 0.0072 | 369 GiB |
+| two V620 | 75 | 323 | **455** | **766** | 0.0068 | 369 GiB |
+| two V620, `RAM_COPY=0` | 66 | 282 | 368 | 586 | 0.0070 | 177 GiB + 84 GiB of Engram file cache |
 
 With a CPU this strong (12 channels of DDR5) two cards pay off from 16 streams up; one stream is slightly slower.
 `RAM_COPY=0` trades speed for about 190 GiB less engine RAM; the file cache can be given back when RAM is short.
-The runs of one row differ by up to 11% at 16 and 64 streams.
+The runs of one row differ by up to 12% at 8 streams, 8% at 16 and 5% at 64.
+
+**Cool the DIMMs.** The CPU experts keep the RAM very busy. Without a fan on the DIMMs this server cut its RAM speed in
+half (367 → 180 GB/s) after a few minutes of load, once the DIMM sensor passed about 70 °C, and the same table showed 331 / 486 /
+341 tok/s at 64 streams. If speed falls after a few minutes, check the DIMM temperature (`sudo ipmitool sensor reading
+DIMM_TEMP`; the name depends on the board).
 
 `RAM_COPY=0` gives every expert one home: the main GPU, one helper card, or RAM for what fits on neither. Each 32 GB card
 takes about 27.5 GiB of experts out of RAM. Busy experts from the helpers and RAM get temporary copies on the main GPU,
