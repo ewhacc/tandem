@@ -62,11 +62,22 @@
 #                         read the rest from the package files (VLLM_TANDEM_RAM_GB)
 #   ENGRAM=files          read Engram rows from the package (or checkpoint) files on demand instead of
 #                         pinning the tables (97 GiB) in RAM (VLLM_TANDEM_ENGRAM_FILES)
+#   HELPER_AMD=0,1        (experimental) AMD helper GPUs (Radeon PRO V620; ROCm device indices) next to one NVIDIA main GPU,
+#                         full FP4: each card holds HELPER_GB GiB of experts (default 27) and computes them. Needs
+#                         install_tandem.sh --amd and, once per boot, sudo sysctl -w vm.compact_unevictable_allowed=0
+#   RAM_COPY=0            (experimental; HELPER_AMD, full FP4, one main GPU) no full copy of the experts in RAM: each expert
+#                         lives on the main GPU, on one helper card, or - only what fits on neither - in RAM. Sets
+#                         ENGRAM=files. If a helper card fails, the server stops (nothing else holds its experts)
+#   HOT_COPIES=N          (with RAM_COPY=0) N of the main GPU's expert slots hold temporary copies of busy experts
+#                         whose home is a helper card or RAM (default 312 = 5.5 GiB)
+#   HOME_SWAPS=R          (with HOT_COPIES) up to R times per second a busy helper-card expert and an idle main-GPU expert
+#                         change places (default 15 below 8 cards, else 0; with 3-7 cards they pause while less than 30% of the
+#                         expert calls miss the main GPU)
 #   SPEC_N=k              DSpark speculative decoding with the drafter in the package (mtp layers), k tokens (0 = off);
 #                         verify steps must fit the decode graphs ((1+k)*NUM_SEQS <= STEP_T), so NUM_SEQS
 #                         defaults to 8/(1+k) (k=3: 2)
 #   STEP_T=N              largest decode step in tokens (seqs x (1+k)) the CUDA graphs cover; default 32 (up to 32
-#                         streams) without a drafter on cards with 48 GB or more, else 8 (smaller cards, or SPEC_N:
+#                         streams; 64 works too) without a drafter on cards with 48 GB or more, else 8 (smaller cards, or SPEC_N:
 #                         a larger step takes GPU memory from the expert cache)
 #   CHUNK=N               tokens per scheduler step (prefill chunk; --max-num-batched-tokens), default 16384 on
 #                         96 GB+ cards (MoE in 8k slices + next-layer prefetch, PFS5), else 4096
@@ -156,6 +167,44 @@ if [ -n "${HELPER_GPU:-}" ]; then
   export CUDA_VISIBLE_DEVICES=${GPU:-0},$HELPER_GPU VLLM_MOE_W2_CPU_HELPER=$(seq -s, $HN $((HN + HG - 1)))
   export VLLM_MOE_W2_HELPER_GB=$(echo "${HELPER_GB:-20}" | awk -F, -v n=$HN '{for(i=1;i<=NF;i++) printf "%s%g", (i>1?",":""), $i/n}') VLLM_MOE_W2_HELPER_SPLIT=${HELPER_SPLIT:-dyn}
 fi
+if [ "${RAM_COPY:-1}" = 0 ]; then
+  [ -n "${HELPER_AMD:-}" ] && [ -n "${FULL_FP4:-}" ] || { echo "RAM_COPY=0 needs HELPER_AMD and FULL_FP4" >&2; exit 2; }
+  [ -z "${SPEC_N:-}" ] || [ "$SPEC_N" = 0 ] || { echo "RAM_COPY=0: no drafter (SPEC_N) yet" >&2; exit 2; }
+  [ "${CHUNK:-16384}" -le 16384 ] || { echo "RAM_COPY=0: CHUNK up to 16384" >&2; exit 2; }
+  # the CPU computes RAM experts only; its cache prefetch would read rows that are not in RAM
+  export VLLM_MOE_W2_HOMES=1 VLLM_MOE_W2_CPU_PF=0
+  HELPER_MIN_T=1 STEP_T=64 ENGRAM=${ENGRAM:-files}
+  # copies take main slots from homes; 27.5 GiB per card then still gives every expert a GPU home with 8 V620s
+  HOT_COPIES=${HOT_COPIES:-312}
+  [ "$HOT_COPIES" = 0 ] || export VLLM_MOE_W2_HOT_COPIES=$HOT_COPIES HELPER_GB=${HELPER_GB:-27.5}
+  # swaps pay while part of the experts live in RAM (2 V620s); with 8 cards every expert has a GPU home and they
+  # gain nothing; in between they pause at a good placement
+  HAN=$(echo "$HELPER_AMD" | tr ',' '\n' | grep -c .)
+  [ "$HOT_COPIES" != 0 ] && [ "$HAN" -lt 8 ] && HOME_SWAPS=${HOME_SWAPS:-15}
+  [ "$HAN" -gt 2 ] && [ "$HAN" -lt 8 ] && export VLLM_MOE_W2_HOME_SWAPS_MISS=${VLLM_MOE_W2_HOME_SWAPS_MISS:-0.30}
+  export VLLM_MOE_W2_HOME_SWAPS=${HOME_SWAPS:-0}
+fi
+if [ -n "${HELPER_AMD:-}" ]; then
+  # AMD helper GPUs, each driven by its own ROCm process (full FP4, one NVIDIA main GPU): HELPER_AMD=0,1 = ROCm device
+  # indices, HELPER_PY = the ROCm venv's python (install_tandem.sh --amd), HELPER_GB per card (32 GB card: 27)
+  [ -n "${HELPER_GPU:-}" ] && { echo "HELPER_AMD and HELPER_GPU exclude each other" >&2; exit 2; }
+  [ -n "${FULL_FP4:-}" ] || { echo "HELPER_AMD needs FULL_FP4" >&2; exit 2; }
+  export VLLM_MOE_W2_HELPER_ROCM=$HELPER_AMD VLLM_MOE_W2_HELPER_PYTHON=${HELPER_PY:-$VENV-rocm/bin/python}
+  [ -x "$VLLM_MOE_W2_HELPER_PYTHON" ] || { echo "HELPER_AMD: no ROCm Python at $VLLM_MOE_W2_HELPER_PYTHON (install_tandem.sh --amd, or HELPER_PY=)" >&2; exit 2; }
+  # HELPER_MIN_T: decode calls under this many tokens keep the helper's routes on the CPU (a lone expert is
+  # faster on a 64-core EPYC than on a V620; a weaker CPU may want 1)
+  export VLLM_MOE_W2_HELPER_GB=${HELPER_GB:-27} VLLM_MOE_W2_HELPER_SPLIT=${HELPER_SPLIT:-slice} VLLM_MOE_W2_HELPER_MIN_T=${HELPER_MIN_T:-2}
+  # Linux memory compaction can stop the AMD cards for seconds: once per boot, sudo sysctl -w
+  # vm.compact_unevictable_allowed=0 (keep it: a file in /etc/sysctl.d). The engine warns when it is not set
+  # HELPER_SOLE: the main pool prefers experts that no helper card holds
+  export VLLM_MOE_W2_HELPER_SOLE=${VLLM_MOE_W2_HELPER_SOLE:-1e6}
+  # with a 96 GB main card a 55 GiB pool is faster than 65.5 at 64 streams and leaves room for KV. Other main GPUs: set BASE_GB; a drafter (SPEC_N) keeps its own STEP_T default
+  _HM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${GPU:-0}" 2>/dev/null | head -1 || true)
+  if [ "$(echo "${GPU:-0}" | tr ',' '\n' | grep -c .)" = 1 ] && [ "${_HM:-0}" -ge 90000 ]; then
+    [ -n "${BASE_GB:-}" ] || { BASE_GB=55; KV_GB=${KV_GB:-12}; }
+    [ -n "${SPEC_N:-}" ] || STEP_T=${STEP_T:-64}
+  fi
+fi
 
 # expert stores: from the package (engine side)
 export VLLM_MOE_W2_CUBIT_DIR=${CUBIT_DIR:-${VLLM_MOE_W2_CUBIT_DIR:-$(cd "$(dirname "$0")" && pwd)/cubins}}
@@ -219,6 +268,8 @@ fi
 [ -n "${RAM_GB:-}" ] && export VLLM_TANDEM_RAM_GB=$(awk "BEGIN{print ${RAM_GB} / ${NGPU}}")
 EG='{"use_thp":true}'
 [ "${ENGRAM:-ram}" = files ] && export VLLM_TANDEM_ENGRAM_FILES=1 && EG='{"cpu_offload":true}'
+# 48 fetcher threads on big CPUs (shorter waits with many streams); smaller CPUs keep the engine's 8
+[ "${ENGRAM:-ram}" = files ] && [ "$(nproc)" -ge 48 ] && export VLLM_TANDEM_ENGRAM_THREADS=${VLLM_TANDEM_ENGRAM_THREADS:-48}
 
 # FP4 hot set: FP4_TOP unset = BASE_GB is the whole expert budget; the FP4 set gets up to half of it, at most
 # K=32 per layer (KS1/KS2: K is a straight speed/quality dial; 32 = the middle), the VQ cache the rest.
@@ -320,6 +371,12 @@ fi
 # 10.0 -> 9.7 s, KL unchanged; full FP4 24.3 -> 23.9 s with the overlap). CAR=0 opts out (bf16 NCCL)
 if [ "${NGPU:-1}" = 2 ] && [ "${CAR:-1}" = 1 ]; then
   export VLLM_TANDEM_CAR=${VLLM_TANDEM_CAR:-int8}
+fi
+# HELPER_PF: in prompts the ROCm helper cards compute the experts they hold, instead of copying them to the main GPU
+# One main GPU, slice split, no dynamic helper cache; chunks over 16384 tokens keep the copy path
+if [ -n "${HELPER_AMD:-}" ] && [ "$NGPU" = 1 ] && [ "$VLLM_MOE_W2_HELPER_SPLIT" = slice ] && [ "${VLLM_MOE_W2_HELPER_DYN:-0}" != 1 ]; then
+  export VLLM_MOE_W2_HELPER_PF=${VLLM_MOE_W2_HELPER_PF:-1}
+  export VLLM_MOE_W2_HELPER_PF_ROWS=${VLLM_MOE_W2_HELPER_PF_ROWS:-$(( CHUNK < 16384 ? CHUNK : 16384 ))}
 fi
 # full FP4 on one GPU: the pool + ~22.5 GiB (non-expert weights, prefill/decode workspace at CHUNK 16384) + KV
 # must fit, else the boot dies ~20 min in. One PRO 6000: BASE_GB 60 + KV 4 peaks at 86.3 of 95.6 GiB after a 92k

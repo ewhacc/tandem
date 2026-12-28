@@ -14,6 +14,7 @@ vllm/model_executor/layers/quantization/fp8.py
 vllm/model_executor/layers/quantization/mxfp4.py
 vllm/model_executor/layers/quantization/utils/moe_w2_anchor.py
 vllm/model_executor/layers/quantization/utils/moe_w2_bf12.py
+vllm/model_executor/layers/quantization/utils/moe_w2_copies.py
 vllm/model_executor/layers/quantization/utils/moe_w2_cpu.cpp
 vllm/model_executor/layers/quantization/utils/moe_w2_cpu.py
 vllm/model_executor/layers/quantization/utils/moe_w2_cubit.py
@@ -21,7 +22,11 @@ vllm/model_executor/layers/quantization/utils/moe_w2_delta.py
 vllm/model_executor/layers/quantization/utils/moe_w2_ep.py
 vllm/model_executor/layers/quantization/utils/moe_w2_exl3.py
 vllm/model_executor/layers/quantization/utils/moe_w2_gate.py
+vllm/model_executor/layers/quantization/utils/moe_w2_helper_launch.cpp
+vllm/model_executor/layers/quantization/utils/moe_w2_helper_proc.py
 vllm/model_executor/layers/quantization/utils/moe_w2_helper.py
+vllm/model_executor/layers/quantization/utils/moe_w2_helper_rocm.py
+vllm/model_executor/layers/quantization/utils/moe_w2_homes.py
 vllm/model_executor/layers/quantization/utils/moe_w2_lend.py
 vllm/model_executor/layers/quantization/utils/moe_w2_looka.py
 vllm/model_executor/layers/quantization/utils/moe_w2_metrics.py

@@ -1137,7 +1137,7 @@ inline void gemv_tokens(const uint8_t* plane, const uint8_t* sc, int K, int nb,
 // graph polls the ack before adding y to the layer output.
 
 constexpr int HDR = 16;     // i32 words per layer: 0 req seq, 1 ack seq, 2 T
-constexpr int TMAX = 32;   // = _TCAP in moe_w2_cpu.py
+constexpr int TMAX = 64;   // = _TCAP in moe_w2_cpu.py
 constexpr int KMAX = 16;   // routes per token the job arrays hold (>= _KCAP: DS 8, Qwen3.8 top-10)
 
 inline void cpu_relax() { _mm_pause(); }

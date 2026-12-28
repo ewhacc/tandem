@@ -7,8 +7,11 @@ batched GEMV: 2 bytes per weight read every decode step (PF1, 2x RTX PRO 6000
 TP2: 23.6 us per layer). Here the e4m3 weight and its per-32 E8M0 scales stay
 in VRAM and small batches dequantize inside the kernel. e4m3 x 2^e8m0 is exact
 in bf16, so the math equals the emulation path (bf16 x bf16, fp32 accumulate)
-up to the summation order; activations stay bf16. Larger batches dequantize
-the weight once per call and use torch.bmm.
+up to the summation order; activations stay bf16. Decode batches up to
+MAX_GEMV_TOKENS use the kernel (one program tile of 16, 32 or 64 tokens);
+larger (prefill) calls dequantize the weight once per call and use torch.bmm,
+which costs ~390 us per layer whatever the batch (M5c: 15 of 38 ms per step at
+32 streams while the limit was 16).
 """
 
 import torch
@@ -16,7 +19,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
-MAX_GEMV_TOKENS = 16
+MAX_GEMV_TOKENS = 64
 
 
 @triton.jit
@@ -120,7 +123,7 @@ def w8a16_wo_a(
         z.stride(0),
         z.stride(1),
         HW_FP8=current_platform.has_device_capability(89),
-        BLOCK_M=MAX_GEMV_TOKENS,
+        BLOCK_M=max(16, triton.next_power_of_2(T)),
         BLOCK_N=block_n,
         BLOCK_K=256,
         num_warps=4,

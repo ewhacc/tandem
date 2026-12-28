@@ -152,6 +152,12 @@ _DECAY = float(os.getenv("VLLM_MOE_W2_DELTA_DECAY", "0.5"))
 # disproportionately many tokens (a one-token expert and a 500-token expert count
 # the same under a flag). Off by default -> the prod serving path is unchanged.
 _COUNT = (_TRACE > 0) or bool(_CAPTURE)
+# Decode steps mark each routed expert with its number of routes instead of 1
+# (the sort kernel has it anyway). With 1s a busy expert at 64 streams ranks
+# like one that a single token uses. Default: only without a full RAM copy,
+# where copies and swaps rank by it; prompts still mark 1.
+_ROUTE_COUNTS = os.getenv("VLLM_MOE_W2_ROUTE_COUNTS", os.getenv(
+    "VLLM_MOE_W2_HOMES", "0")) == "1"
 
 # ---- GPU-pool warm-start (the "learning cache", colibri's .coli_usage) ----
 # The tiered store's heat.json warms the HOST arena, but the GPU slot pool
@@ -218,6 +224,12 @@ _FP4_ASYNC = os.getenv("VLLM_MOE_W2_FP4_ASYNC", "1") == "1"
 # Replay of the SA1 trace (KL prefill + W1), full FP4 freq 5 s: cap 1 -15% missed routes; live (PP4 epyc TP2) neutral:
 # 102.0 fresh, 98.4 after a KL pass (no cap 98.6). Off by default.
 _FREQ_CAP = float(os.getenv("VLLM_MOE_W2_FREQ_CAP", "0"))
+# VLLM_MOE_W2_HELPER_SOLE=W (> 1, with helper cards; 0 = off): the main pool
+# keeps experts that no helper card holds: their eviction value and their
+# promotion rank are (freq + 1) * W, and helper-held experts are promoted only
+# into free slots or over other helper-held ones. Otherwise the pool drops a
+# once-hot expert no card holds, and its routes fall to the CPU (M4n, 12-23).
+_SOLE_W = float(os.getenv("VLLM_MOE_W2_HELPER_SOLE", "0"))
 _STATIC_BY_LAYER: dict[int, list[int]] | None = None
 
 
@@ -404,10 +416,11 @@ class DeltaTier:
         # Dropped windows starved lazy promotion on gate-OFF cells
         # (pro6000x1 GPQA token median +9.7%, sign p=0.005 - the cold-pool
         # signature at intact accuracy).
-        self._seen_accum = torch.zeros_like(self.seen)
+        wide = torch.int32 if _ROUTE_COUNTS else _seen_dtype    # sums of steps
+        self._seen_accum = torch.zeros_like(self.seen, dtype=wide)
         self._accum_reset = False
         self._seen_host = torch.zeros_like(self.seen, device="cpu",
-                                           pin_memory=True)
+                                           dtype=wide, pin_memory=True)
         # P10 (VLLM_MOE_W2_DELTA_RANK=step_w): per-(layer,expert) max routing
         # weight of the current seen window, scattered in-graph next to
         # `seen` (amax reduce, fixed shapes). Read only by force_promote's
@@ -605,7 +618,9 @@ class DeltaTier:
         self._pfst = dict.fromkeys(
             ("calls", "uniq", "hit", "pf", "fetch", "p_free", "p_trans",
              "p_res", "o_free", "o_trans", "o_res"), 0)
+        self._pf_held = None    # [n_layers, E]: the helpers' (HELPER_PF)
         self._pf = None     # prefill next-layer prefetch: (layer, event, plan)
+        self._home = None   # [n_slots] bool: never evicted (moe_w2_homes)
         self._n_pf = 0
 
     def _write_slot(self, slot: int, row: torch.Tensor) -> None:
@@ -692,6 +707,20 @@ class DeltaTier:
         self._owner_li[slot] = li
         self._owner_ei[slot] = ei
         self._owner_tick[slot] = self._tick
+
+    def load_home(self, li: int, ei: int, row: torch.Tensor) -> None:
+        """moe_w2_homes, at load: (li, ei) lives in this pool for good (no
+        other copy of its row exists)."""
+        with self._lock:
+            if self._home is None:
+                self._home = torch.zeros(self.n_slots, dtype=torch.bool)
+            slot = self._free.pop()
+            self.pool[slot].copy_(row)
+            torch.cuda.current_stream(self.dev).synchronize()
+            self.slot_table[li, ei] = slot
+            self._mirror[li, ei] = slot
+            self._own(slot, li, ei)
+            self._home[slot] = True
 
     @property
     def _owner(self):
@@ -883,6 +912,34 @@ class DeltaTier:
     def notify_capture(self):
         """Compatibility hook; manager commits occur only after step_end."""
 
+    _sole = None    # [layers, experts] bool: on no helper card
+    _offload = None     # moe_w2_cpu._LiveOff (HELPER_OFF=live:N)
+    _copies = None      # moe_w2_copies.Copies (HOT_COPIES=N)
+
+    def set_offload(self, plan) -> None:
+        self._offload = plan
+
+    def set_prompt_held(self, keys, held) -> None:
+        """HELPER_PF: experts the helper cards compute in prompts, so the
+        next-layer prefetch does not copy them."""
+        m = torch.zeros_like(self._mirror, dtype=torch.bool)
+        for i, k in enumerate(keys):
+            m[k] = held[i].to(m.device)
+        self._pf_held = m
+
+    def set_sole(self, keys, sole) -> None:
+        """Helper arm: which experts no helper card holds (_SOLE_W)."""
+        if _SOLE_W <= 1 or self._policy != "freq":
+            return
+        m = torch.zeros_like(self._mirror, dtype=torch.bool)
+        for i, k in enumerate(keys):
+            m[k] = sole[i].to(m.device)
+        with self._lock:
+            self._sole = m
+        logger.info("moe_w2 [%s] pool keeps experts on no helper card first "
+                    "(x%g): %d of %d, pool %d slots", self._tag, _SOLE_W,
+                    int(m.sum()), len(keys) * sole.shape[1], self.n_slots)
+
     def _tick_once(self):
         self._tick += 1
         if self._tag == "base" and _DIRECT_ASYNC:
@@ -980,12 +1037,28 @@ class DeltaTier:
             # across ALL layers (vs the layer-sorted order that starved past layer 0).
             # STATIC membership: frozen tiers never lazy-promote (stats above
             # keep accruing — the freq signal stays observable).
-            if self._policy != "need" and not self._frozen:
+            if (self._policy != "need" and not self._frozen
+                    and self._home is None):    # homes: nothing moves in decode
                 if self._policy == "freq" and len(cand) > 1:
                     ca = torch.tensor(cand)
-                    order = torch.argsort(self._freq[ca[:, 0], ca[:, 1]],
-                                          descending=True)
+                    pr = self._freq[ca[:, 0], ca[:, 1]].double()
+                    if self._sole is not None:
+                        pr = torch.where(self._sole[ca[:, 0], ca[:, 1]],
+                                         (pr + 1) * _SOLE_W, pr)
+                    order = torch.argsort(pr, descending=True)
                     cand = [cand[i] for i in order.tolist()]
+                if self._sole is not None and cand:
+                    # helper-held candidates never displace a sole expert
+                    o = self._owner_li >= 0
+                    room = len(self._free) + int((o & ~self._sole[
+                        self._owner_li.clamp(min=0),
+                        self._owner_ei.clamp(min=0)]).sum())
+                    keep = []
+                    for c in cand[:_PROMOTE_PER_TICK]:
+                        if bool(self._sole[c]) or room > 0:
+                            keep.append(c)
+                            room -= 1
+                    cand = keep
                 # Lazy-promotion hysteresis (opt-in): into a FULL pool, only
                 # candidates clearly hotter than the weakest eligible victim
                 # may displace (anti ping-pong; colibri's 25%+4 REPIN rule).
@@ -998,6 +1071,10 @@ class DeltaTier:
                         cand = [(li, ei) for li, ei in cand
                                 if float(self._freq[li, ei]) > bar]
                 self._promote_batch(cand[:_PROMOTE_PER_TICK])
+            if self._offload is not None:
+                self._offload.plan(self._freq, self._mirror)
+            if self._copies is not None:
+                self._copies.note(li_idx, ei_idx, cnt)
             now = time.monotonic()
             ds = self._steps_total - self._decay_step_mark
             if _DECAY_STEPS > 0 and ds > 0:
@@ -1346,6 +1423,9 @@ class DeltaTier:
             key = self._need[lic, eic].double()
         elif self._policy == "freq":
             key = self._freq[lic, eic].double()
+            if self._sole is not None:
+                key = torch.where(self._sole[lic, eic], (key + 1) * _SOLE_W,
+                                  key)
         else:
             # double, not clone: the tensorized owner-tick is int64 and the
             # inf sentinel below cannot be represented there (lru is not a
@@ -1365,6 +1445,8 @@ class DeltaTier:
         # step that marked them is over and they are not step-pinned.
         hard = torch.zeros_like(li, dtype=torch.bool)
         hard |= (li < 0)
+        if self._home is not None:
+            hard |= self._home
         hard |= self._step_pin_mask
         hard |= self._layer_pin_mask
         if self._async_fill():
@@ -1590,7 +1672,7 @@ class DeltaTier:
         self._win_promoted += len(plan)
         return len(plan)
 
-    def flush_fills(self) -> None:
+    def flush_fills(self, step: bool = True) -> None:
         """Runner thread, before a forward (a step boundary on the forward
         stream). Issues the manager's queued plan without any host wait:
           forward stream: unmap victims, record E
@@ -1600,6 +1682,12 @@ class DeltaTier:
         slot."""
         from vllm.model_executor.layers.quantization.utils import (
             moe_w2_vprefetch)
+        if self._offload is not None:
+            self._offload.flush()
+        if self._copies is not None and step:
+            # never inside a prompt layer: its split between main GPU and
+            # helpers is already fixed when it asks for its experts
+            self._copies.flush()
         ring = self._tag == "base"   # the lookahead ring is the base tier's
         if not (self._fill_queue or self._unmap_queue
                 or (ring and moe_w2_vprefetch._S.ring_queue)):
@@ -1759,7 +1847,23 @@ class DeltaTier:
         layers; EP: own experts). Membership stays dynamic. FF4: a cold pool
         missed 3.2 of 6 routed experts per token."""
         import time as _time
-        from vllm.model_executor.layers.quantization.utils import moe_w2_ep
+        from vllm.model_executor.layers.quantization.utils import (
+            moe_w2_cpu, moe_w2_ep)
+        from vllm.model_executor.layers.quantization.utils import moe_w2_homes
+        if moe_w2_homes.enabled():
+            # loaded into their slots by the loader; check them all
+            p = moe_w2_homes.plan(self.E, self.slot_bytes, self.n_slots)
+            want = torch.zeros_like(self._mirror, dtype=torch.bool)
+            for k in p.keys:
+                want[k] = p.of(k) == moe_w2_homes.MAIN
+            tab = self.slot_table.cpu()
+            ok = int((want & (self._mirror >= 0) & (tab == self._mirror)).sum())
+            if ok != p.n_main or int(self._home.sum()) != p.n_main:
+                raise RuntimeError(f"moe_w2 homes: {ok} of {p.n_main} main "
+                                   "homes are in the pool")
+            logger.info("moe_w2 [%s] homes: %d experts fixed in the pool, %d "
+                        "slots spare", self._tag, ok, self.n_slots - ok)
+            return ok
         path = os.getenv("VLLM_MOE_W2_BASE_RAM_RANK", "")
         frac = float(os.getenv("VLLM_MOE_W2_FP4_WARM", "0.95"))
         if not path or not os.path.exists(path) or frac <= 0:
@@ -1772,7 +1876,9 @@ class DeltaTier:
                     continue
                 li, _rk, ei, c = ln.split()[:4]
                 li, ei = int(li), int(ei)
-                if li in self._store and moe_w2_ep.local(ei):
+                # alt split: the helper's experts never run on this GPU
+                if (li in self._store and moe_w2_ep.local(ei)
+                        and not moe_w2_cpu.helper_owns(li, ei)):
                     cand.append((int(c), li, ei))
         cand.sort(key=lambda t: -t[0])
         pairs = [(li, ei) for _c, li, ei in cand[:int(self.n_slots * frac)]]
@@ -2355,8 +2461,14 @@ class DeltaTier:
         rm = rm.get(li) if rm else None
         main = torch.cuda.current_stream(self.dev)
         with self._lock:
-            miss = (self._mirror[li] < 0).nonzero().flatten().tolist()
+            miss = self._mirror[li] < 0
+            if self._pf_held is not None:
+                miss = miss & ~self._pf_held[li]
+            miss = miss.nonzero().flatten().tolist()
             cand = [(li, e) for e in miss if rm is None or rm[e] >= 0]
+            if self._home is not None:      # only RAM homes have a row
+                has = self._store.has(li)
+                cand = [c for c in cand if bool(has[c[1]])]
             if not cand:
                 return
             self._in_pf = True
@@ -2418,7 +2530,7 @@ class DeltaTier:
             # "resident" for queued / in-flight fills. A prefill reads the
             # pool with no host fallback, so issue the queue and order the
             # forward stream after every in-flight copy + mapping first.
-            self.flush_fills()
+            self.flush_fills(step=False)
             main = torch.cuda.current_stream(self.dev)
             with self._lock:
                 for done, _slots in self._fills_inflight:
@@ -2533,6 +2645,10 @@ class DeltaTier:
             self._freq[pli, pei] += 1.0
             self._n_promoted += len(plan)
             self._win_promoted += len(plan)
+        if len(plan) < len(cand) and self._home is not None:
+            raise RuntimeError(
+                f"moe_w2 homes: layer {layer_key}: {len(cand) - len(plan)} of "
+                f"{len(cand)} RAM experts found no spare main slot")
         if len(plan) < len(cand):
             if self._tag == "base":
                 logger.warning_once(
@@ -2831,6 +2947,11 @@ class DeltaTier:
                             freq=self._prof_freq.clone(), tick=self._tick)
             torch.save(snap, path + ".tmp")
             os.replace(path + ".tmp", path)
+            if os.getenv("VLLM_MOE_W2_NEED_PROF_HIST", "0") == "1":
+                # one file per summary: counts so far + the pool's contents
+                snap["held"] = self._mirror.clone() >= 0
+                snap["time"] = time.time()
+                torch.save(snap, f"{path}.{self._tick:08d}")
         except Exception as e:  # noqa: BLE001 - observability must not kill serving
             logger.warning("need profile dump to %s failed: %s", path, e)
 

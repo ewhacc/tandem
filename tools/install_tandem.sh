@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Install Tandem-vLLM into a fresh Python venv (no Docker, no root).
 #
-#   tools/install_tandem.sh [--prefix DIR] [--src DIR] [--python python3.12] [--check] [--no-link]
+#   tools/install_tandem.sh [--prefix DIR] [--src DIR] [--python python3.12] [--check] [--no-link] [--amd]
 #
 #   --prefix  venv to create (default ~/.venvs/tandem); must not hold another vLLM
 #   --src     engine source: the release tree's engine/ (default when present), a tree with
 #             TANDEM_FILES, or a vllm-v0.31.0 checkout of branch moet-v0.31.0 (dev layout)
 #   --check   only check the prerequisites
+#   --amd     also set up AMD helper cards (experimental, Radeon PRO V620): a second venv <prefix>-rocm with
+#             PyTorch for ROCm (about 15 GB). Uses the kernel's own amdgpu driver; no ROCm system packages needed.
+#             Can be run later on an existing install
 #
 # Steps:
 #   1. prerequisites: Linux x86-64, NVIDIA driver + a supported GPU: SM120 (RTX 50xx / RTX PRO
@@ -32,7 +35,7 @@ PREFIX=$HOME/.venvs/tandem
 # release layout (engine/, deps/deepgemm/, cubins/ next to tools/), else the dev layout
 if [ -d "$HERE/../engine" ]; then SRC=$HERE/../engine; else SRC=$HERE/../vllm-v0.31.0; fi
 PY=python3.12
-CHECK=0
+CHECK=0; AMD=0
 while [ $# -gt 0 ]; do
   case $1 in
     --prefix) PREFIX=$2; shift 2 ;;
@@ -40,11 +43,13 @@ while [ $# -gt 0 ]; do
     --src) SRC=$2; shift 2 ;;
     --python) PY=$2; shift 2 ;;
     --check) CHECK=1; shift ;;
+    --amd) AMD=1; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
 VLLM_VER=0.31.0
 FI_VER=0.7.0.post1
+ROCM_TORCH=2.14.1+rocm7.2
 DGN=_C.cpython-312-x86_64-linux-gnu.so
 if [ -f "$HERE/../deps/deepgemm/$DGN" ]; then DG_DEF=$HERE/../deps/deepgemm/$DGN
 else DG_DEF=$HERE/../deps/deepgemm-C-out/$DGN; fi
@@ -108,6 +113,13 @@ ISA=avx2; grep -qw avx512f /proc/cpuinfo && ISA=avx512
 [ -f "$DG_SO" ] || die "prebuilt DeepGEMM _C not found at $DG_SO (DG_SO=...)"
 [ -d "$CUBINS" ] || die "SM120 cubins not found at $CUBINS (CUBINS=...)"
 say "ok: GPU compute ${CC% }, CUDA $NVCC_VER ($CUDA_HOME), $PYDESC, g++ $(g++ -dumpversion), CPU $ISA"
+if [ "$AMD" = 1 ]; then
+  [ -e /dev/kfd ] || die "--amd: no /dev/kfd (AMD card not found, or the amdgpu kernel driver is not loaded)"
+  { [ -r /dev/kfd ] && [ -w /dev/kfd ]; } || die "--amd: no access to /dev/kfd: sudo usermod -aG render,video $(id -un), then log in again"
+  say "ok: AMD compute driver"
+  [ "$(cat /proc/sys/vm/compact_unevictable_allowed 2> /dev/null || echo 0)" = 0 ] || say "note: AMD helper cards can pause for" \
+    "seconds while Linux compacts memory. As root, once: echo vm.compact_unevictable_allowed=0 > /etc/sysctl.d/90-tandem-amd.conf && sysctl --system"
+fi
 [ "$CHECK" = 1 ] && exit 0
 
 # ---- 2. venv + stock vLLM wheel
@@ -181,6 +193,31 @@ while [ \$# -gt 0 ] && [[ \$1 == *=* ]] && [[ \$1 != -* ]]; do export "\$1"; shi
 exec "$PREFIX/share/tandem/tandem_serve.sh" "\$@"
 EOF
 chmod +x "$PREFIX/bin/tandem-serve"
+
+# ---- 6b. AMD helper cards: their process runs in its own venv
+if [ "$AMD" = 1 ]; then
+  RP=$PREFIX-rocm; RPY=$RP/bin/python
+  if [ -x "$RPY" ] && [ "$("$RPY" -c 'import torch; print(torch.__version__)' 2> /dev/null)" = "$ROCM_TORCH" ]; then
+    say "reusing $RP (torch $ROCM_TORCH)"
+  else
+    say "installing torch $ROCM_TORCH in $RP (several GB)"
+    IDX=https://download.pytorch.org/whl/${ROCM_TORCH#*+}
+    if [ "$MKVENV" = uv ]; then
+      "$UV" venv -q --allow-existing --seed --python "$UVPY" "$RP"
+      "$UV" pip install -q --python "$RPY" --index-url "$IDX" "torch==$ROCM_TORCH" numpy
+    else
+      "$PY" -m venv "$RP"
+      "$RPY" -m pip install -q --index-url "$IDX" "torch==$ROCM_TORCH" numpy
+    fi
+  fi
+  "$RPY" -c "
+import torch, triton, numpy
+n = torch.cuda.device_count()
+assert n, 'torch sees no AMD GPU'
+for i in range(n):
+    p = torch.cuda.get_device_properties(i)
+    print(f'AMD card {i}: {p.name}, {p.gcnArchName}, {p.total_memory / 2**30:.0f} GiB')" || die "--amd: the ROCm venv does not work"
+fi
 
 # ---- smoke check (no GPU work)
 (cd /tmp && "$VPY" -c "

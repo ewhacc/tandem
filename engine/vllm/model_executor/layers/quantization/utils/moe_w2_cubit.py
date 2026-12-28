@@ -33,6 +33,7 @@ The MTP drafter keeps the stock DeepGEMM-MXFP4 path: layer names containing
 import ctypes
 import functools
 import os
+import time
 
 import torch
 
@@ -681,6 +682,7 @@ _FP4_HOT = os.getenv("VLLM_MOE_W2_FP4_HOT", "")
 # w2e_fp4) - the VQ base is never read in decode; prefill makes each chunk's
 # experts FP4-resident first (PREFILL_FP4=ensure). Native-quality mode.
 _FP4_FULL = os.getenv("VLLM_MOE_W2_FP4_FULL", "")
+_FULL_SKIP_W2 = os.getenv("VLLM_MOE_W2_FULL_SKIP_W2", "1") == "1"
 
 
 if _FP4_FULL and not _PREFILL_FP4_ENSURE:
@@ -713,6 +715,50 @@ def _neg_row(n: int, dev) -> torch.Tensor:
     return _NEG_ROWS[k]
 
 
+def pack_mxfp4_row(w13, sc13, w2, sc2) -> torch.Tensor:
+    """Checkpoint MXFP4 tensors of one expert (w1 over w3; scales) -> its
+    pool row [fp4_13|sc13|fp4_2|sc2]."""
+    from vllm.model_executor.layers.quantization.utils.moe_w2_planes import (
+        mxfp4_to_nibbles, pack_fp4_fragment_major)
+    return torch.cat([pack_fp4_fragment_major(mxfp4_to_nibbles(w13)),
+                      pack_scales(sc13),
+                      pack_fp4_fragment_major(mxfp4_to_nibbles(w2)),
+                      pack_scales(sc2)])
+
+
+def unpack_mxfp4_row(row, N13: int, K13: int, N2: int,
+                     K2: int) -> torch.Tensor:
+    """Inverse of pack_mxfp4_row: pool row -> flat checkpoint bytes
+    [w1|w3, their scales, w2, its scales]."""
+    from vllm.model_executor.layers.quantization.utils.moe_w2_planes import (
+        unpack_fp4_fragment_major, unpack_scales)
+    out, a = [], 0
+    for n, k in ((N13, K13), (N2, K2)):
+        nib = unpack_fp4_fragment_major(row[a:a + n * k // 2], n, k).view(
+            -1, 2)
+        a += n * k // 2
+        out += [nib[:, 0] | (nib[:, 1] << 4),
+                unpack_scales(row[a:a + n * k // 32], n, k).flatten()]
+        a += n * k // 32
+    return torch.cat(out)
+
+
+def ckpt_row(lidx: int, e: int, dev) -> torch.Tensor:
+    """Pool row of one expert read from the MXFP4 checkpoint (checks)."""
+    from safetensors import safe_open
+
+    def get(nm):
+        name = f"layers.{lidx}.ffn.experts.{e}.{nm}"
+        with safe_open(os.path.join(_FP4_FULL, _FP4_FULL_MAP[name]),
+                       "pt") as f:
+            return f.get_tensor(name).view(torch.uint8)
+    return pack_mxfp4_row(
+        torch.cat([get("w1.weight"), get("w3.weight")]).to(dev),
+        torch.cat([get("w1.scale"), get("w3.scale")]).to(dev),
+        get("w2.weight").contiguous().to(dev),
+        get("w2.scale").contiguous().to(dev))
+
+
 def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
                     N2: int, K2: int) -> None:
     """Full FP4: the layer's experts (EP: own) from the checkpoint, packed on
@@ -728,6 +774,7 @@ def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
     if lidx is None:
         raise RuntimeError(f"VLLM_MOE_W2_FP4_FULL: layer {layer_key} has no "
                            "transformer index")
+    FP4_FULL_LIDX[layer_key] = lidx
     global _FP4_FULL_MAP
     if _FP4_FULL_MAP is None:
         with open(os.path.join(_FP4_FULL, "model.safetensors.index.json")) as f:
@@ -742,7 +789,28 @@ def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
     sl = tw > 1 and not moe_w2_ep.active()
     c13, s13 = N13 * K13 // 2, N13 * K13 // 32
     c2, s2 = N2 * K2 // 2, N2 * K2 // 32
-    host = torch.empty((len(owned), c13 + s13 + c2 + s2), dtype=torch.uint8)
+    from vllm.model_executor.layers.quantization.utils import moe_w2_homes
+    homes = None
+    if moe_w2_homes.enabled():
+        # no full RAM copy: rows for RAM homes only, main homes go straight
+        # into their pool slots, the helper daemons read their own
+        homes = moe_w2_homes.plan(E, tier.slot_bytes, tier.n_slots).of(
+            layer_key)
+        if c13 + s13 + c2 + s2 != tier.slot_bytes:
+            raise RuntimeError("moe_w2 homes: row and slot sizes differ")
+        host = tier._store.open_layer(layer_key, homes == moe_w2_homes.RAM)
+        owned = [e for e in owned if int(homes[e]) != moe_w2_homes.HELPER]
+    else:
+        host = torch.empty((len(owned), c13 + s13 + c2 + s2),
+                           dtype=torch.uint8)
+
+    def put(i, e, row):
+        if homes is None:
+            host[i].copy_(row, non_blocking=False)
+        elif int(homes[e]) == moe_w2_homes.MAIN:
+            tier.load_home(layer_key, e, row)
+        else:
+            host[e].copy_(row, non_blocking=False)
     dev = torch.device("cuda", torch.cuda.current_device())
     files: dict = {}
     try:
@@ -778,7 +846,7 @@ def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
                                  pack_scales(sc13),
                                  pack_fp4_fragment_major(n2),
                                  pack_scales(sc2)])
-                host[i].copy_(row, non_blocking=False)
+                put(i, e, row)
                 continue
             b = f"layers.{lidx}.ffn.experts.{e}."
             w1, w3 = get(b + "w1.weight"), get(b + "w3.weight")
@@ -797,13 +865,12 @@ def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
             assert w13.numel() * 2 == N13 * K13 and w2.numel() * 2 == N2 * K2, (
                 f"VLLM_MOE_W2_FP4_FULL: {b} shapes {tuple(w13.shape)} / "
                 f"{tuple(w2.shape)} do not match the model")
-            row = torch.cat([pack_fp4_fragment_major(mxfp4_to_nibbles(w13)),
-                             pack_scales(sc13),
-                             pack_fp4_fragment_major(mxfp4_to_nibbles(w2)),
-                             pack_scales(sc2)])
-            host[i].copy_(row, non_blocking=False)
+            put(i, e, pack_mxfp4_row(w13, sc13, w2, sc2))
     finally:
         files.clear()
+    if homes is not None:
+        tier._store.add_open_layer(layer_key, host)
+        return
     tier.add_layer_host_sections(
         layer_key, (host[:, :c13], host[:, c13:c13 + s13]),
         (host[:, c13 + s13:c13 + s13 + c2], host[:, c13 + s13 + c2:]),
@@ -816,6 +883,9 @@ def _stage_fp4_full(tier, layer, layer_key: int, E: int, N13: int, K13: int,
 
 _FP4_FULL_MAP = None
 _FP4_FULL_PREFIX: dict = {}
+# layer key -> transformer layer index of the staged checkpoint experts (the
+# standalone helper daemon reads the same experts from the files)
+FP4_FULL_LIDX: dict = {}
 
 
 def _fp4_full_fp8_prefix(lidx: int) -> str | None:
@@ -3130,7 +3200,12 @@ def _route_prep_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
                        fb_ptr, seen1_ptr, seen2_ptr, log_ptr, n, top_k,
                        log_t, log_k, n_exp, REMAP: tl.constexpr,
                        SEEN1: tl.constexpr, SEEN2: tl.constexpr,
-                       LOG: tl.constexpr, BLOCK: tl.constexpr):
+                       LOG: tl.constexpr, BLOCK: tl.constexpr,
+                       REAL: tl.constexpr = False, CNT: tl.constexpr = 0):
+    # CNT = N (>= n): the seen marks are this step's routes of the expert
+    # (every route of an expert writes the same value), else 1.
+    # REAL: the seen marks keep the real ids of remapped routes (HELPER_OFF=
+    # live ranks experts by them).
     # Decode routing prep in one launch (PF4): EP remap (other ranks'
     # routes -> weight 0, id -> the layer's fallback own expert), binary
     # seen marks and the route_log copy. Same values as moe_w2_ep.remap +
@@ -3145,13 +3220,22 @@ def _route_prep_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
         w = tl.load(w_ptr + i, mask=m, other=0.0)
         tl.store(w_out_ptr + i, tl.where(own, w, tl.zeros_like(w)), mask=m)
         fb = tl.load(fb_ptr).to(e.dtype)
+        er = e
         e = tl.where(own, e, fb)
         tl.store(ids_out_ptr + i, e, mask=m)
-    ok = m & (e >= 0) & (e < n_exp)
+    es = er if REAL else e
+    ok = m & (es >= 0) & (es < n_exp)
+    if CNT:
+        a = tl.arange(0, CNT)
+        al = tl.load(ids_ptr + a, mask=a < n, other=-1)
+        c = tl.sum((es[:, None] == al[None, :]).to(tl.int32), axis=1)
+        mark = tl.minimum(tl.maximum(c, 1), 255).to(tl.uint8)
+    else:
+        mark = tl.full(es.shape, 1, tl.uint8)
     if SEEN1:
-        tl.store(seen1_ptr + e, tl.full(e.shape, 1, tl.uint8), mask=ok)
+        tl.store(seen1_ptr + es, mark, mask=ok)
     if SEEN2:
-        tl.store(seen2_ptr + e, tl.full(e.shape, 1, tl.uint8), mask=ok)
+        tl.store(seen2_ptr + es, mark, mask=ok)
     if LOG:
         t = i // top_k
         j = i % top_k
@@ -3167,7 +3251,9 @@ def _decode_sort_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
                         n_exp, n_slots, n_blocks, B: tl.constexpr,
                         BN: tl.constexpr, BS: tl.constexpr, BM: tl.constexpr,
                         REMAP: tl.constexpr, SEEN1: tl.constexpr,
-                        SEEN2: tl.constexpr, LOG: tl.constexpr):
+                        SEEN2: tl.constexpr, LOG: tl.constexpr,
+                        REAL: tl.constexpr = False,
+                        CNT: tl.constexpr = False):
     # Decode routing in ONE program (n = T*top_k <= BN routes): the routing
     # prep of _route_prep_kernel, moe_align_block_size (sorted ids padded
     # with n, per-block expert ids, -1 past the end, padded count) and the
@@ -3190,11 +3276,8 @@ def _decode_sort_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
         tl.store(ids_out_ptr + i, ef, mask=m)
     else:
         ef = e
-    ok = m & (ef >= 0) & (ef < n_exp)
-    if SEEN1:
-        tl.store(seen1_ptr + ef, tl.full(ef.shape, 1, tl.uint8), mask=ok)
-    if SEEN2:
-        tl.store(seen2_ptr + ef, tl.full(ef.shape, 1, tl.uint8), mask=ok)
+    es = e if REAL else ef      # REAL: see _route_prep_kernel
+    ok = m & (es >= 0) & (es < n_exp)
     if LOG:
         t = i // top_k
         j = i % top_k
@@ -3205,6 +3288,16 @@ def _decode_sort_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
     same = (k2[:, None] == k2[None, :]) & key_ok[:, None] & key_ok[None, :]
     before = tl.sum((same & (i[None, :] < i[:, None])).to(tl.int32), axis=1)
     total = tl.sum(same.to(tl.int32), axis=1)
+    # seen marks: 1, or (CNT) this step's routes of the expert; every route of
+    # an expert writes the same value
+    if CNT:
+        mark = tl.minimum(tl.maximum(total, 1), 255).to(tl.uint8)
+    else:
+        mark = tl.full(es.shape, 1, tl.uint8)
+    if SEEN1:
+        tl.store(seen1_ptr + es, mark, mask=ok)
+    if SEEN2:
+        tl.store(seen2_ptr + es, mark, mask=ok)
     first = key_ok & (before == 0)
     pad = ((total + B - 1) // B) * B
     lower = first[None, :] & (k2[None, :] < k2[:, None])
@@ -5029,7 +5122,7 @@ def route_trace_step(input_ids, positions) -> None:
     # the V2 runner writes the last sampled token into the id buffer on the
     # GPU after this hook: keep views and copy them at the step's first MoE
     # call (the forward has consumed the final ids by then)
-    _RT["steps"].append([_RT["calls"], input_ids, positions])
+    _RT["steps"].append([_RT["calls"], input_ids, positions, time.time()])
     _RT["pend"] = True
 
 
@@ -5055,6 +5148,7 @@ def _route_trace_flush() -> None:
     if steps:
         # call index (global) at which each step starts, its ids, positions
         out["step_call"] = np.array([st[0] for st in steps], np.int64)
+        out["step_time"] = np.array([st[3] for st in steps], np.float64)
         out["step_T"] = np.array([len(st[1]) for st in steps], np.int32)
         out["step_ids"] = torch.cat([st[1] for st in steps]).numpy()
         out["step_pos"] = torch.cat([st[2] for st in steps]).numpy()
@@ -5078,6 +5172,66 @@ if _ROUTE_TRACE:
     atexit.register(_route_trace_flush)
 
 
+# Route replay (speed measurement only, WRONG OUTPUT): with
+# VLLM_MOE_W2_ROUTE_REPLAY=<dir>, decode steps take their top-k ids from the
+# recorded token rows <dir>/<name>.pt (int16 [layers, tokens, k], built from a
+# ROUTE_TRACE of a run with correct output), so that placements and
+# HELPER_SCALE runs, whose own output is wrong, are compared on one real
+# workload. <dir>/current holds the name (empty or missing: own routes);
+# rewriting it starts the recording over.
+_ROUTE_REPLAY = os.getenv("VLLM_MOE_W2_ROUTE_REPLAY", "")
+_RR: dict = {"tag": None, "src": None, "pos": 0, "all": {}}
+
+
+def _route_replay_init(n_layers: int, k: int, dev) -> None:
+    with torch.inference_mode(False):   # the step hook writes them
+        _RR["cur"] = torch.zeros(n_layers, _PREFILL_T, k, dtype=torch.int32,
+                                 device=dev)
+        _RR["on"] = torch.zeros(1, dtype=torch.bool, device=dev)
+
+
+def route_replay_step(n: int, decode: bool) -> None:
+    """Before a forward of n tokens: load the next n recorded rows."""
+    if "cur" not in _RR or torch.cuda.is_current_stream_capturing():
+        return
+    f = os.path.join(_ROUTE_REPLAY, "current")
+    try:
+        tag = os.stat(f).st_mtime_ns
+    except OSError:
+        tag = None
+    if tag != _RR["tag"]:
+        name = open(f).read().strip() if tag is not None else ""
+        if name and name not in _RR["all"]:
+            _RR["all"][name] = torch.load(
+                os.path.join(_ROUTE_REPLAY, name + ".pt")).to(
+                    _RR["cur"].device)
+        _RR["src"] = _RR["all"].get(name)
+        _RR["tag"], _RR["pos"] = tag, 0
+        logger.warning("moe_w2 ROUTE_REPLAY: %s", name or "off")
+    src = _RR["src"]
+    _RR["on"].fill_(src is not None and decode and n <= _PREFILL_T)
+    if src is None or not decode or n > _PREFILL_T:
+        return
+    if _RR["pos"] + _PREFILL_T > src.shape[1]:
+        _RR["pos"] = 0
+    a = _RR["pos"]
+    _RR["cur"][:src.shape[0]].copy_(src[:, a:a + _PREFILL_T])
+    _RR["pos"] = a + n
+
+
+def _route_replay(topk_ids, layer_key):
+    if "cur" not in _RR:        # first (eager) call, before graph capture
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("ROUTE_REPLAY: no eager call before capture")
+        from vllm.model_executor.layers.quantization.utils import moe_w2_delta
+        _route_replay_init(moe_w2_delta._BASE_TIER.n_layers,
+                           topk_ids.shape[1], topk_ids.device)
+    if topk_ids.shape[0] > _PREFILL_T:
+        return topk_ids
+    cur = _RR["cur"][layer_key, :topk_ids.shape[0]].to(topk_ids.dtype)
+    return torch.where(_RR["on"] & (topk_ids >= 0), cur, topk_ids)
+
+
 def _moe_w2_forward(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -5094,6 +5248,8 @@ def _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key, on_slice=None):
     """on_slice(y, a, b): called after rows [a, b) of the routed output are
     final (each prefill slice, or the whole batch once)."""
     from vllm.model_executor.layers.quantization.utils import prefill_timers
+    if _ROUTE_REPLAY:
+        topk_ids = _route_replay(topk_ids, layer_key)
     if _ROUTE_TRACE:
         _route_trace(x, topk_weights, topk_ids, layer_key)
     if _GAIN_PATH:
@@ -5101,6 +5257,14 @@ def _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key, on_slice=None):
             topk_ids.long()].to(topk_weights.dtype)
     with prefill_timers.span("moe_w2"):
         T = x.shape[0]
+        hpf = False      # HELPER_PF: helper cards take part of this chunk
+        if T > _PREFILL_T and _FP4_FULL and not _EXL3_BASE:
+            from vllm.model_executor.layers.quantization.utils import (
+                moe_w2_cpu, moe_w2_delta)
+            hpf = (moe_w2_cpu._HPF and _real_batch()
+                   and moe_w2_cpu.prompt_start(layer_key, x, topk_ids,
+                                               topk_weights,
+                                               moe_w2_delta._TIER))
         if (_PREFILL_SLICE > 0 and T > _PREFILL_SLICE
                 and not torch.cuda.is_current_stream_capturing()):
             # big prefill chunk: the MoE runs in equal slices (each one stays
@@ -5122,10 +5286,17 @@ def _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key, on_slice=None):
                 finally:
                     _SLICE_SKIP_ENSURE = False
                     _SLICE_ENSURE_IDS[0] = None
-                if on_slice is not None:
+                if on_slice is not None and not hpf:
                     on_slice(y, a, b)
+            if hpf:
+                moe_w2_cpu.prompt_join(y)
+                if on_slice is not None:
+                    for a in range(0, T, step):
+                        on_slice(y, a, min(a + step, T))
         else:
             y = _moe_w2_forward_timed(x, topk_weights, topk_ids, layer_key)
+            if hpf:
+                moe_w2_cpu.prompt_join(y)
             if on_slice is not None:
                 on_slice(y, 0, T)
     from vllm.model_executor.layers.quantization.utils import (
@@ -5296,8 +5467,18 @@ def _moe_w2_forward_timed(
             hsplit = moe_w2_cpu.helper_split(layer_key, T)
         if not hsplit:
             hpre = moe_w2_cpu.helper_prefill(layer_key, T)
-    hroute = hsplit or hpre  # the helper's routes leave the main GPU
-    fused_prep = _FUSED_PREP and not prefill and not hroute
+    hpf_own = (moe_w2_cpu.prompt_own()
+               if prefill and st.get("base", False) else None)
+    # the helper's routes leave the main GPU
+    hroute = hsplit or hpre or hpf_own is not None
+    # M4 load balancing: the offload remap has the EP remap's contract, so it
+    # runs in the fused routing prep (one launch; the torch remap cost ~1000
+    # tiny kernels per step, as much as the offload saved, M4b 12-21)
+    off_tab = None
+    if hsplit and not moe_w2_ep.active():
+        off_tab = moe_w2_cpu.helper_off_tables(layer_key)
+    fused_prep = (_FUSED_PREP and not prefill
+                  and (not hroute or off_tab is not None))
     prep_done = False      # seen marks + route_log already written
     dsort = (fused_prep and _DECODE_SORT
              and topk_ids.numel() <= _DECODE_SORT_MAX)
@@ -5344,10 +5525,29 @@ def _moe_w2_forward_timed(
                 topk_ids, mblock, st["E"], expert_map=ep_map,
                 ignore_invalid_experts=True)
         topk_ids = ep_ids
+    elif off_tab is not None:
+        # M4: the offload copies' routes leave the main GPU (fused prep)
+        ep_map, _fb = off_tab
+        ep_w = torch.empty_like(topk_weights)
+        ep_ids = torch.empty_like(topk_ids)
+        if dsort:
+            (sorted_ids, expert_blocks, num_post, prep_done,
+             inv_pre) = _decode_sort(layer_key, topk_ids, topk_weights,
+                                     ep_ids, ep_w, ep_map, _fb, st["E"],
+                                     mblock)
+        else:
+            prep_done = _route_prep(layer_key, topk_ids, topk_weights,
+                                    ep_ids, ep_w, ep_map, _fb, st["E"])
+            sorted_ids, expert_blocks, num_post = moe_align_block_size(
+                topk_ids, mblock, st["E"], expert_map=ep_map,
+                ignore_invalid_experts=True)
+        topk_weights = ep_w
+        topk_ids = ep_ids
     elif hroute:
         # helper alt split: the helper's experts leave the main GPU's GEMMs,
         # seen marks and fetches; moe_w2_cpu.request gets the full routing
-        h_own, h_fb = moe_w2_cpu.helper_own(layer_key)
+        h_own, h_fb = (hpf_own if hpf_own is not None
+                       else moe_w2_cpu.helper_own(layer_key))
         topk_weights, h_ids, h_map = moe_w2_helper.remap(
             h_own, h_fb, topk_weights, topk_ids)
         sorted_ids, expert_blocks, num_post = moe_align_block_size(
@@ -5829,10 +6029,19 @@ def _moe_w2_forward_timed(
             tier.pool.data_ptr(), tier.slot_bytes, off_w, off_s, st["E"],
             K, N, mblock, T * top_k / max(1, st["E"]), stream)
 
+    # Full FP4 decode with the CPU engine on: no pair ever reads the 2-bit
+    # base (its slot row is all -1, the engine's DIRECT share is 0), so its
+    # GEMMs would only early-exit on every pair (33 / 60 us per layer at 16 /
+    # 32 streams, M5c). Skip the two launches.
+    skip_w2 = (_FULL_SKIP_W2 and bool(_FP4_FULL) and base_mode and not prefill
+               and cpu_on and tier is not None and not stage_f
+               and not _FP4_DOWN_ONLY)
+
     def _gemm1():
         if use_afrag:
             _afrag_repack(ws["a1"], ws["a1f"], pairs, st["K13"])
-        _launch(w2tier, st["K13"], d[0], st["N13"], pairs, stream)
+        if not skip_w2:
+            _launch(w2tier, st["K13"], d[0], st["N13"], pairs, stream)
         if tier is not None and not prefill:
             if use_w4s:
                 _launch("w4q", st["K13"], ws["desc4s"][0], st["N13"], pairs,
@@ -5914,7 +6123,8 @@ def _moe_w2_forward_timed(
     def _gemm2():
         if use_afrag:
             _afrag_repack(ws["a2"], ws["a2f"], pairs, st["K2"])
-        _launch(w2tier, st["K2"], d[1], st["N2"], pairs, stream)
+        if not skip_w2:
+            _launch(w2tier, st["K2"], d[1], st["N2"], pairs, stream)
         if tier is not None and not prefill:
             if use_w4s:
                 _launch("w4q", st["K2"], ws["desc4s"][1], st["N2"], pairs,
@@ -6027,9 +6237,16 @@ def _moe_w2_forward_timed(
 
 # One-launch decode routing (_decode_sort_kernel): routing prep + expert
 # sort + inverse map. Up to _DECODE_SORT_MAX routes (T*top_k); larger calls
-# keep the 4-launch path. Opt out: VLLM_MOE_W2_DECODE_SORT=0.
+# keep the 4-launch path. Opt out: VLLM_MOE_W2_DECODE_SORT=0. The one program
+# is O(routes^2): in-graph 1.0 us at 6-24 routes, 3.8 at 48, 15 at 96, 295 at
+# 192; the 4 launches stay at 4.6 us (M5e 2026-12-24).
 _DECODE_SORT = os.getenv("VLLM_MOE_W2_DECODE_SORT", "1") == "1"
-_DECODE_SORT_MAX = 128
+_DECODE_SORT_MAX = int(os.getenv("VLLM_MOE_W2_DECODE_SORT_MAX", "48"))
+
+
+def _off_live() -> bool:
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cpu
+    return moe_w2_cpu._OFF_LIVE > 0
 
 
 def _decode_sort(layer_key, ids, w, ids_out, w_out, emap, fb, n_exp, block):
@@ -6075,7 +6292,8 @@ def _decode_sort(layer_key, ids, w, ids_out, w_out, emap, fb, n_exp, block):
         BS=triton.next_power_of_2(slots),
         BM=triton.next_power_of_2(nblk),
         REMAP=remap, SEEN1=fold, SEEN2=tier is not None,
-        LOG=log is not None, num_warps=4)
+        LOG=log is not None, REAL=remap and _off_live(),
+        CNT=moe_w2_delta._ROUTE_COUNTS and not remap, num_warps=4)
     return sorted_ids, eids, npost, fold, inv
 
 
@@ -6099,7 +6317,11 @@ def _route_prep(layer_key, ids, w, ids_out, w_out, emap, fb, n_exp) -> bool:
     log = btier.route_log if fold else None
     n = ids.numel()
     lg = log[layer_key] if log is not None else ids
-    _route_prep_kernel[(triton.cdiv(n, 256),)](
+    # counting compares every pair of routes: small blocks, decode sizes only
+    cnt = (triton.next_power_of_2(n) if moe_w2_delta._ROUTE_COUNTS
+           and not remap and fold and n <= 1024 else 0)
+    blk = 32 if cnt else 256
+    _route_prep_kernel[(triton.cdiv(n, blk),)](
         ids, w if remap else ids, ids_out if remap else ids,
         w_out if remap else ids, emap if remap else ids,
         fb if remap else ids,
@@ -6109,7 +6331,8 @@ def _route_prep(layer_key, ids, w, ids_out, w_out, emap, fb, n_exp) -> bool:
         log.shape[1] if log is not None else 0,
         log.shape[2] if log is not None else 1, n_exp,
         REMAP=remap, SEEN1=fold, SEEN2=tier is not None,
-        LOG=log is not None, BLOCK=256)
+        LOG=log is not None, BLOCK=blk,
+        REAL=remap and _off_live(), CNT=cnt)
     return fold
 
 

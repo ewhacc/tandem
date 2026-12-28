@@ -141,6 +141,10 @@ def pre_forward(runner, scheduler_output, input_ids, num_scheduled_tokens,
     if moe_w2_cubit._ROUTE_TRACE:
         n = int(scheduler_output.total_num_scheduled_tokens)
         moe_w2_cubit.route_trace_step(input_ids[:n], runner.positions[:n])
+    if moe_w2_cubit._ROUTE_REPLAY:
+        moe_w2_cubit.route_replay_step(
+            int(scheduler_output.total_num_scheduled_tokens),
+            max_num_scheduled_tokens <= 4)
 
     # moe_w2 Mode 2b: reserve this step's prefetch ring (decode-sized
     # steps only; prefill fetches per layer via ensure_resident).
@@ -1652,6 +1656,10 @@ def v2_pre_forward(runner, input_batch) -> None:
         moe_w2_cubit.route_trace_step(
             runner.input_buffers.input_ids[:num_tokens],
             runner.input_buffers.positions[:num_tokens])
+    if moe_w2_cubit._ROUTE_REPLAY:
+        _pf = getattr(input_batch, "is_prefilling_np", None)
+        moe_w2_cubit.route_replay_step(
+            int(num_tokens), not (_pf is not None and bool(_pf.any())))
     from vllm.model_executor.layers.quantization.utils import moe_w2_shadow
     if moe_w2_shadow.enabled():
         moe_w2_shadow.set_rows(input_batch)

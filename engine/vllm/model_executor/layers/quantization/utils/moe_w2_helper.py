@@ -117,18 +117,57 @@ def _enable_peer(src: int, dst: int) -> bool:
         r = cu.cuCtxEnablePeerAccess(peer, 0)
     return r in (0, 704)    # 704: CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
 
-_DEV = os.getenv("VLLM_MOE_W2_CPU_HELPER", "").strip()
-BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
+# M3: VLLM_MOE_W2_HELPER_ROCM=<HIP device list> - helper GPUs driven by a
+# standalone daemon (moe_w2_helper_rocm.py, full FP4 only) from another
+# torch build (VLLM_MOE_W2_HELPER_PYTHON); the indices are the daemon's
+# own (not this process's CUDA devices)
+_ROCM = os.getenv("VLLM_MOE_W2_HELPER_ROCM", "").strip()
+_DEV = os.getenv("VLLM_MOE_W2_CPU_HELPER", "").strip() or _ROCM
+BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
 
 
 def enabled() -> bool:
     return _DEV != ""
 
 
+def rocm() -> bool:
+    return _ROCM != ""
+
+
+# M3s: in VLLM_MOE_W2_HELPER_ROCM, "c<N>" = an NVIDIA GPU (physical index N)
+# under the same standalone daemon, run by this interpreter (CUDA torch);
+# encoded as CUDA_BASE + N in devices()
+CUDA_BASE = 100
+
+
+def scale() -> int:
+    """VLLM_MOE_W2_HELPER_SCALE=K (speed only, WRONG OUTPUT): every helper
+    card stands for K cards. Experts are dealt to all K x G cards; a real
+    card holds and computes only its own card's share, the other shares are
+    dropped (neither the main GPU nor the CPU computes them)."""
+    return max(1, int(os.getenv("VLLM_MOE_W2_HELPER_SCALE", "1")))
+
+
+def _rank_share(v: list) -> list:
+    """Helper daemons under plain tensor parallel (experts sliced, EP off):
+    each rank drives its own cards, every W-th of the list."""
+    if not rocm():
+        return v
+    from vllm.model_executor.layers.quantization.utils import moe_w2_ep
+    w, r = moe_w2_ep.tp_ids()
+    return v[r::w] if w > 1 and not moe_w2_ep.active() else v
+
+
 def devices() -> list:
     """Helper device indices (VLLM_MOE_W2_CPU_HELPER, comma list: a helper
-    group; RG1207 multi-helper, each device holds its own share)."""
-    return [int(d) for d in _DEV.split(",") if d.strip() != ""]
+    group; RG1207 multi-helper, each device holds its own share;
+    VLLM_MOE_W2_HELPER_ROCM: the daemons' device indices, c<N> = CUDA)."""
+    out = []
+    for d in _DEV.split(","):
+        d = d.strip()
+        if d:
+            out.append(CUDA_BASE + int(d[1:]) if d[0] in "cC" else int(d))
+    return _rank_share(out)
 
 
 def warm_gbs() -> list:
@@ -137,7 +176,7 @@ def warm_gbs() -> list:
     v = [float(x) for x in
          (os.getenv("VLLM_MOE_W2_HELPER_GB", "0") or "0").split(",")]
     n = max(len(devices()), 1)
-    return v * n if len(v) == 1 else v
+    return v * n if len(v) == 1 else _rank_share(v)
 
 
 def warm_gb() -> float:
@@ -238,8 +277,15 @@ def warm_sets(keys, n_experts: int, slot_bytes: int, skip: int,
     ent = _rank_entries(keys, n_experts)
     if allow is not None:
         ent = [t for t in ent if allow(t[1], t[2])]
-    n = int(warm_gb() * 2**30 // slot_bytes)
-    take = ent[1:2 * n:2] if split_mode() else ent[skip:skip + n]
+    n = int(warm_gb() * scale() * 2**30 // slot_bytes)
+    band = os.getenv("VLLM_MOE_W2_HELPER_BAND", "").strip()
+    if split_mode() and band:
+        # VLLM_MOE_W2_HELPER_BAND=<rank> (alt split, test): the helper owns
+        # the n ranking entries from that global rank on (0 = the hottest),
+        # exclusively, instead of every other one of the top 2n
+        take = ent[int(band):int(band) + n]
+    else:
+        take = ent[1:2 * n:2] if split_mode() else ent[skip:skip + n]
     sets = {k: [] for k in keys}
     for _c, li, ei in take:
         sets[li].append(ei)

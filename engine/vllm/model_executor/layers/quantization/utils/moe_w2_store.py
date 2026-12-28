@@ -1338,6 +1338,9 @@ def make_store(tag: str, n_layers: int, n_experts: int, slot_bytes: int,
             min(store.n_hot, n_layers * n_experts) * slot_bytes / 2**30,
             " (page cache dropped after each read)" if store.drop else "")
         return store
+    if tag == "fp4" and os.getenv("VLLM_MOE_W2_HOMES", "0") == "1":
+        from vllm.model_executor.layers.quantization.utils import moe_w2_homes
+        return moe_w2_homes.HomesStore(slot_bytes, pinned=pinned)
     dir_ = os.getenv("VLLM_MOE_W2_STORE_DIR", "").strip()
     if not dir_:
         return PinnedHostStore(slot_bytes, pinned=pinned)

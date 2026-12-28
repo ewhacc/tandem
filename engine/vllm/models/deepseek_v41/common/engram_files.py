@@ -19,6 +19,8 @@ box keeps only the rows it uses in memory. Per step and Engram layer:
 Layer 1's lookup has layer 0 to hide behind, layer 14's has 13 layers.
 Every graph replay issues a fresh seq, so the protocol is capture-safe.
 VLLM_TANDEM_ENGRAM_THREADS: fetcher pool size (default 8).
+VLLM_TANDEM_ENGRAM_FAST=0: the old reader (scales from the page cache too, one
+disk read at a time per thread).
 """
 
 import ctypes
@@ -39,6 +41,7 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 logger = init_logger(__name__)
 
 _ON = os.getenv("VLLM_TANDEM_ENGRAM_FILES", "0") == "1"
+_FAST = os.getenv("VLLM_TANDEM_ENGRAM_FAST", "1") == "1"
 _HDR = 16
 _SPIN = 20_000_000      # ack polls before the GPU gives up (error counted)
 
@@ -112,7 +115,9 @@ def _build():
     lib = ctypes.CDLL(so)
     lib.ef_create.restype = ctypes.c_void_p
     lib.ef_create.argtypes = ([ctypes.c_int] + [ctypes.c_void_p] * 9
-                              + [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int])
+                              + [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int,
+                                 ctypes.c_int])
+    lib.ef_scales_in_ram.argtypes = [ctypes.c_void_p]
     lib.ef_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.ef_destroy.argtypes = [ctypes.c_void_p]
     return lib
@@ -197,11 +202,13 @@ def _start() -> None:
         arr(ctypes.c_void_p, [l.req.data_ptr() for l in ls]),
         arr(ctypes.c_void_p, [l.lv.data_ptr() for l in ls]),
         arr(ctypes.c_void_p, [l.ls.data_ptr() for l in ls]),
-        first.lv.shape[1], first.ls.shape[1], thr)
+        first.lv.shape[1], first.ls.shape[1], thr, int(_FAST))
     if not _State.fetch:
         raise RuntimeError("Engram file fetcher: mapping the tables failed")
     _State.enc = enc            # keep the path bytes alive
-    logger.info("Engram file fetcher started: %d layers, %d threads", n, thr)
+    logger.info("Engram file fetcher started: %d layers, %d threads, scales of "
+                "%d layers in RAM", n, thr,
+                _State.lib.ef_scales_in_ram(_State.fetch))
 
 
 def publish(emb, hash_ids: torch.Tensor) -> None:
