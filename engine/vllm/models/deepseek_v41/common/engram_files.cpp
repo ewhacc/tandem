@@ -16,7 +16,14 @@
 // bitmap of the pages it has touched. The map is cleared every few seconds:
 // the kernel may have dropped pages meanwhile (a stale bit only costs an
 // ordinary page fault).
+//
+// Decode steps ask for few rows: the first SMALL_THR threads serve them and
+// poll. Further threads help only with requests of BIG_ROWS rows or more
+// (prompts, large batches) and otherwise sleep in a futex, so that they do not
+// take CPU time from the CPU experts.
 #include <fcntl.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -48,6 +55,8 @@ struct Layer {
 
 const size_t PAGE = 4096;
 const double SEEN_S = 10;
+const int SMALL_THR = 8;
+const int BIG_ROWS = 512;
 
 struct Fetch {
   std::vector<Layer> L;
@@ -57,7 +66,9 @@ struct Fetch {
   Layer* cur = nullptr;
   bool ahead = true;
   int rows = 0;
+  int n_act = 1;                      // threads on this job
   std::atomic<uint64_t> gen{0};
+  std::atomic<uint32_t> gen_big{0};   // the same for the threads that sleep
   std::atomic<int> done{0};
   std::atomic<bool> stop{false};
   std::vector<std::thread> th;
@@ -83,7 +94,7 @@ struct Fetch {
 
   void part(int tid) {
     Layer& l = *cur;
-    long lo = (long)rows * tid / n_thr, hi = (long)rows * (tid + 1) / n_thr;
+    long lo = (long)rows * tid / n_act, hi = (long)rows * (tid + 1) / n_act;
     if (ahead && hi - lo > 1) ask(l, lo, hi);   // one row: the copy faults it in
     for (long i = lo; i < hi; i++) {
       int64_t r = l.req[i];
@@ -114,6 +125,31 @@ struct Fetch {
     }
   }
 
+  void helper(int tid) {
+    uint32_t seen = 0;
+    int idle = 0;
+    while (!stop.load()) {
+      uint32_t g = gen_big.load(std::memory_order_acquire);
+      if (g == seen) {
+        if (++idle < 500) { _mm_pause(); continue; }
+        syscall(SYS_futex, (uint32_t*)&gen_big, FUTEX_WAIT_PRIVATE, seen,
+                nullptr, nullptr, 0);   // returns at once if it has changed
+        continue;
+      }
+      if (stop.load()) return;
+      idle = 0;
+      seen = g;
+      part(tid);
+      done.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+
+  void wake_helpers() {
+    gen_big.fetch_add(1);
+    syscall(SYS_futex, (uint32_t*)&gen_big, FUTEX_WAKE_PRIVATE, INT32_MAX,
+            nullptr, nullptr, 0);
+  }
+
   void job(Layer& l, int32_t seq) {
     auto t0 = std::chrono::steady_clock::now();
     std::atomic_thread_fence(std::memory_order_acquire);
@@ -123,10 +159,12 @@ struct Fetch {
       for (auto& w : l.seen) w.store(0, std::memory_order_relaxed);
       l.t_seen = t0;
     }
+    n_act = rows >= BIG_ROWS || n_thr < SMALL_THR ? n_thr : SMALL_THR;
     done.store(0, std::memory_order_relaxed);
     gen.fetch_add(1, std::memory_order_acq_rel);
+    if (n_act > SMALL_THR) wake_helpers();
     part(0);
-    while (done.load(std::memory_order_acquire) < n_thr - 1) _mm_pause();
+    while (done.load(std::memory_order_acquire) < n_act - 1) _mm_pause();
     std::atomic_thread_fence(std::memory_order_seq_cst);
     l.hdr[1] = seq;
     l.served = seq;
@@ -234,7 +272,8 @@ void* ef_create(int n_layers, const char** wpath, const int64_t* woff,
     l.ls = (uint8_t*)ls[i];
     l.served = l.hdr[0];
   }
-  for (int t = 1; t < f->n_thr; t++) f->th.emplace_back(&Fetch::worker, f, t);
+  for (int t = 1; t < f->n_thr; t++)
+    f->th.emplace_back(t < SMALL_THR ? &Fetch::worker : &Fetch::helper, f, t);
   f->master = std::thread(&Fetch::master_loop, f);
   return f;
 }
@@ -248,6 +287,7 @@ void ef_destroy(void* p) {
   Fetch* f = (Fetch*)p;
   f->stop = true;
   f->master.join();
+  f->wake_helpers();
   for (auto& t : f->th) t.join();
   for (auto& l : f->L) {
     for (int k = 0; k < 2; k++)

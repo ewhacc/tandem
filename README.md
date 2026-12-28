@@ -143,13 +143,14 @@ tandem-serve MODEL=~/models/v41-1214-tandem FULL_FP4=~/models/v41-1214 GPU=0 HEL
 tandem-serve MODEL=~/models/v41-1214-tandem FULL_FP4=~/models/v41-1214 GPU=0 HELPER_AMD=0,1 RAM_COPY=0
 ```
 
-DeepSeek-V4.1-Flash-1214, full FP4, greedy, no drafter. Decode tok/s, all streams together, mean of two server runs:
+DeepSeek-V4.1-Flash-1214, full FP4, greedy, no drafter. Decode tok/s, all streams together, mean of two server runs
+(`RAM_COPY=0`: four):
 
 | | 1 stream | 8 | 16 | 64 | KL | engine RAM |
 |---|---|---|---|---|---|---|
 | no helper (`BASE_GB=65.5 STEP_T=64`) | **79** | 316 | 391 | 331 | 0.0072 | 369 GiB |
 | two V620 | 75 | **323** | **449** | **486** | 0.0068 | 369 GiB |
-| two V620, `RAM_COPY=0` | 67 | 298 | 378 | 339 | 0.0070 | 177 GiB + 84 GiB of Engram file cache |
+| two V620, `RAM_COPY=0` | 67 | 287 | 370 | 341 | 0.0070 | 177 GiB + 84 GiB of Engram file cache |
 
 With a CPU this strong (12 channels of DDR5) two cards pay off from 16 streams up; one stream is slightly slower.
 `RAM_COPY=0` trades speed for about 190 GiB less engine RAM; the file cache can be given back when RAM is short.
@@ -518,7 +519,8 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 - **Full FP4 without a full copy of the experts in RAM** (new, experimental): `RAM_COPY=0`, with AMD helper cards.
 - **`ENGRAM=files` reads new rows faster.** The scales now stay in RAM (5.7 GiB with the package) and all reads of a request go to the
   SSD at once. New rows arrive 1.4–2.6× faster (package tables on a PCIe 3.0 SSD); rows already in the page cache are as fast as before.
-  CPUs with 48 or more threads use 48 reader threads (was 8). `VLLM_TANDEM_ENGRAM_FAST=0` restores the old reader.
+  CPUs with 48 or more threads use 48 reader threads for requests of 512 rows or more (prompts, large batches); smaller ones
+  keep 8. `VLLM_TANDEM_ENGRAM_FAST=0` restores the old reader.
 - Decode steps of 17–64 tokens: one attention projection kernel took about 0.4 ms per layer above 16 tokens; it now takes
   0.03 ms. The CPU experts take steps of up to 64 tokens (was 32).
 - **Full FP4 serves up to 32 streams by default** (was 8; more requests waited in the queue), on cards with 48 GB or more
@@ -529,7 +531,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   every mode. KL to stock vLLM: full FP4 0.0067–0.0074, VQ2 0.147, K=32 0.109, the same before and after traffic except
   with `RAM_COPY=0` (0.0070 → 0.0072). GSM8K 29–30 of 30 in every mode. Qwen3.8-Flash-Next: KL 0.0166 to
   FP8, 106 tok/s at one stream and 880 at 16 (`BASE_GB=64`). 0.4.0 and 0.5.0 run in turns with the same settings: equal at
-  one stream (full FP4 on one GPU 80 tok/s, Qwen with `BASE_GB=8` 94); at 8 streams the differences (−2 to −4%) are within the
+  one stream (full FP4 on one GPU 80 tok/s, checkpoint-only on two 112, Qwen with `BASE_GB=8` 94); at 8 streams the differences (−2 to −4%) are within the
   spread between starts.
 
 ## Changes in 0.4.0
