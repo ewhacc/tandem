@@ -1322,6 +1322,8 @@ def _arm_helper(btier, keys, st, H, I, lim, vq) -> None:
         if rocm:
             cfg.update(
                 ckpt=moe_w2_cubit._FP4_FULL, tp=(tw, tr),
+                # the add reads only flagged rows: cards skip the others
+                tm=_S.g_tm is not None,
                 lidx=[int(moe_w2_cubit.FP4_FULL_LIDX.get(k, k)) for k in keys],
                 # M3: graph self-ack + zero-copy blocks (0 / 0: stream-write
                 # ack, copies in and out)

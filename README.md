@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.5.1
+# Tandem-vLLM 0.5.2
 
 Run DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next on one or two workstation GPUs. The routed experts live in host
 RAM (DeepSeek: 2-bit VQ codes or the original FP4; Qwen: FP4), a GPU cache holds the most-used ones, and missed
@@ -482,7 +482,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.5.1 |
+| model | status in 0.5.2 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
@@ -517,6 +517,23 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   SM120's block-scaled MMA (`mma_traits_sm120.hpp`), used by our own VQ prefill kernel (0.3.2).
 - **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
   router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes in 0.5.2
+
+- Fixed: full FP4 on **two main GPUs** (`SPLIT=tp`) with AMD helper cards (`HELPER_AMD=`) gave wrong results for the experts on the
+  AMD cards whenever a decode step held a single token, so mostly with one stream (0.5.0 and 0.5.1). The text could drift from
+  the model's normal answers without any error message. One main GPU, NVIDIA helpers and setups without helpers were not affected.
+- Faster expert kernel on the Radeon PRO V620. The gain grows with the tokens per step: a large job (19 experts, 40 token rows) takes
+  1.0 ms instead of 1.6 in a kernel benchmark. With two cards the server gains little, because the CPU and the main GPU set the
+  pace. DeepSeek-V4.1-Flash-1214, RTX PRO 6000 + 2x V620, full FP4, `STEP_T=64`, 36 varied prompts of 400 tokens, all tokens /
+  wall time, tok/s, mean of two server runs each, run in turns:
+
+  | | 1 stream | 8 | 16 |
+  |---|---|---|---|
+  | 0.5.1 | 70 | 206 | 215 |
+  | 0.5.2 | 70 | 210 | 220 |
+
+  KL to stock vLLM is unchanged at 0.0068.
 
 ## Changes in 0.5.1
 
@@ -742,7 +759,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.5.1
+## Not in 0.5.2
 - AMD GPUs as the main GPU, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next (see [Models](#models)); a 2-bit package for Qwen3.8.
 - A partly pinned full FP4 for 256 GB boxes (planned). Full FP4 with a helper GPU works (`HELPER_SPLIT=slice` or

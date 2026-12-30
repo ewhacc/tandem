@@ -48,29 +48,26 @@ import triton.language as tl
 
 PAGE = 4096
 HDR = 16
-BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
+BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 # ----------------------------------------------------------------- kernels
 @triton.jit
 def _e2m1_f16(v):
-    """uint8 nibble (0..15) -> fp16, exact."""
-    v = v.to(tl.int32)
-    idx = v & 7
-    e = idx >> 1
-    m = idx & 1
-    bits = tl.where(idx >= 2, ((e + 14) << 10) | (m << 9),
-                    tl.where(idx == 1, 0x3800, 0))
-    bits = bits | ((v & 8) << 12)
+    """uint8 nibble (0..15) -> value * 2^-14 as fp16, exact: e2m1's bits are
+    the low exponent bits and the top mantissa bit of fp16 (0.5 becomes a
+    subnormal); _scale_f16 carries the 2^14."""
+    v = v.to(tl.int16)
+    bits = ((v & 7) << 9) | ((v & 8) << 12)
     return bits.to(tl.int16).to(tl.float16, bitcast=True)
 
 
 @triton.jit
 def _scale_f16(sc):
-    """UE8M0 byte -> 2^(s-127) as fp16 (weights' scales stay in range)."""
-    return ((sc.to(tl.int32) - 112) << 10).to(tl.int16).to(tl.float16,
-                                                            bitcast=True)
+    """UE8M0 byte -> 2^(s-127+14) as fp16 (weights' scales stay in range)."""
+    return ((sc.to(tl.int32) - 98) << 10).to(tl.int16).to(tl.float16,
+                                                           bitcast=True)
 
 
 @triton.jit
@@ -133,8 +130,9 @@ def _front_kernel(x_addr, ids_addr, w_addr, msk_addr, hmap_ptr, nl, n, E, kc,
 
 @triton.jit
 def _front2_kernel(x_addr, ids_addr, w_addr, msk_addr, hmap_ptr, nl, n, E, H,
-                   ids_d, msk_d, xs_ptr, loc_ptr, wr_ptr, NR: tl.constexpr,
-                   RB: tl.constexpr, XB: tl.constexpr):
+                   ids_d, msk_d, xs_ptr, loc_ptr, wr_ptr, kc,
+                   NR: tl.constexpr, RB: tl.constexpr, XB: tl.constexpr,
+                   KR: tl.constexpr):
     """Large batches, first of two launches: programs 0..NR-1 copy RB routes
     each (ids, mask, weight) and store loc[j] = the route's row on this
     device, -1 when not ours; the others convert x like _front_kernel."""
@@ -142,6 +140,17 @@ def _front2_kernel(x_addr, ids_addr, w_addr, msk_addr, hmap_ptr, nl, n, E, H,
     if pid >= NR:
         nxb = tl.cdiv(H // 2, XB)
         t = (pid - NR) // nxb
+        # only tokens with a route here: the others' rows are never read
+        q = tl.arange(0, KR)
+        qm = q < kc
+        qi = tl.load(ids_addr.to(tl.pointer_type(tl.int32)) + t * kc + q,
+                     mask=qm, other=0, volatile=True)
+        qk = tl.load(msk_addr.to(tl.pointer_type(tl.int32)) + t * kc + q,
+                     mask=qm, other=0, volatile=True)
+        ql = tl.load(hmap_ptr + tl.minimum(tl.maximum(qi, 0), E), mask=qm,
+                     other=0)
+        if tl.sum((qm & (qk != 0) & (ql < nl)).to(tl.int32), axis=0) == 0:
+            return
         jx = ((pid - NR) % nxb) * XB + tl.arange(0, XB)
         mx = jx < H // 2
         xp = x_addr.to(tl.pointer_type(tl.bfloat16)) + t * H
@@ -169,23 +178,25 @@ def _front2_kernel(x_addr, ids_addr, w_addr, msk_addr, hmap_ptr, nl, n, E, H,
 
 @triton.jit
 def _group_kernel(loc_ptr, n, kc, sexp_ptr, scnt_ptr, stok_ptr, srt_ptr,
-                  R: tl.constexpr, TB: tl.constexpr):
+                  RB: tl.constexpr, TB: tl.constexpr):
     """Second launch, one program per device row s: slot s = row s, its
     routes in order (stok / srt), scnt[s]; sexp[s] = s, -1 with no route."""
     s = tl.program_id(0)
-    j = tl.arange(0, R)
-    act = tl.load(loc_ptr + j, mask=j < n, other=-1) == s
-    pos = tl.cumsum(act.to(tl.int32), axis=0) - 1
-    cnt = tl.sum(act.to(tl.int32), axis=0)
-    tl.store(stok_ptr + s * TB + pos, j // kc, mask=act)
-    tl.store(srt_ptr + s * TB + pos, j, mask=act)
+    cnt = 0
+    for a in range(0, n, RB):
+        j = a + tl.arange(0, RB)
+        act = tl.load(loc_ptr + j, mask=j < n, other=-1) == s
+        pos = cnt + tl.cumsum(act.to(tl.int32), axis=0) - 1
+        tl.store(stok_ptr + s * TB + pos, j // kc, mask=act)
+        tl.store(srt_ptr + s * TB + pos, j, mask=act)
+        cnt += tl.sum(act.to(tl.int32), axis=0)
     tl.store(scnt_ptr + s, cnt)
     tl.store(sexp_ptr + s, tl.where(cnt > 0, s, -1))
 
 
 @triton.jit
 def _w13_kernel(xs_ptr, w_ptr, s_ptr, sexp_ptr, scnt_ptr, stok_ptr, act_ptr,
-                H, I, lim, TB: tl.constexpr, BN: tl.constexpr,
+                H, I, lim, TB: tl.constexpr, TC: tl.constexpr, BN: tl.constexpr,
                 CH: tl.constexpr, LIM: tl.constexpr):
     """Slot s, rows [pn*BN, +BN) of gate (w1) and up (w3): fp32 sums over
     the slot's tokens, SwiGLU (gate <= lim, |up| <= lim), act fp16 stored
@@ -197,7 +208,7 @@ def _w13_kernel(xs_ptr, w_ptr, s_ptr, sexp_ptr, scnt_ptr, stok_ptr, act_ptr,
         return
     cnt = tl.load(scnt_ptr + s)
     rn = pn * BN + tl.arange(0, BN)
-    rt = tl.arange(0, TB)
+    rt = tl.arange(0, TC)
     rc = tl.arange(0, CH)
     nb = H // 2
     G = H // 32
@@ -205,40 +216,41 @@ def _w13_kernel(xs_ptr, w_ptr, s_ptr, sexp_ptr, scnt_ptr, stok_ptr, act_ptr,
     wu = wg + I * nb
     sg = s_ptr + e.to(tl.int64) * (2 * I * G) + rn[:, None] * G
     su = sg + I * G
-    accg = tl.zeros((TB, BN), dtype=tl.float32)
-    accu = tl.zeros((TB, BN), dtype=tl.float32)
-    for c in range(nb // CH):
-        o = c * CH + rc[None, :]
-        bg = tl.load(wg + o)
-        bu = tl.load(wu + o)
-        fg = _scale_f16(tl.load(sg + o // 16))
-        fu = _scale_f16(tl.load(su + o // 16))
-        lg = _e2m1_f16(bg & 15) * fg
-        hg = _e2m1_f16(bg >> 4) * fg
-        lu = _e2m1_f16(bu & 15) * fu
-        hu = _e2m1_f16(bu >> 4) * fu
-        for t in range(cnt):
-            tok = tl.load(stok_ptr + s * TB + t)
-            xb = xs_ptr + tok * H + c * CH + rc
-            xe = tl.load(xb)[None, :]
-            xo = tl.load(xb + nb)[None, :]
-            rg = tl.sum((lg * xe + hg * xo).to(tl.float32), axis=1)
-            ru = tl.sum((lu * xe + hu * xo).to(tl.float32), axis=1)
-            sel = (rt == t)[:, None]
-            accg += tl.where(sel, rg[None, :], 0.0)
-            accu += tl.where(sel, ru[None, :], 0.0)
-    if LIM:
-        accg = tl.minimum(accg, lim)
-        accu = tl.minimum(tl.maximum(accu, -lim), lim)
-    a = accg / (1.0 + tl.exp(-accg)) * accu
     p = rn // 2 + (rn % 2) * (I // 2)
-    tl.store(act_ptr + (s * TB + rt)[:, None] * I + p[None, :],
-             a.to(tl.float16), mask=(rt < cnt)[:, None])
+    for q in range(0, cnt, TC):     # TC tokens per pass over the weights
+        accg = tl.zeros((TC, BN), dtype=tl.float32)
+        accu = tl.zeros((TC, BN), dtype=tl.float32)
+        for c in range(nb // CH):
+            o = c * CH + rc[None, :]
+            bg = tl.load(wg + o)
+            bu = tl.load(wu + o)
+            fg = _scale_f16(tl.load(sg + o // 16))
+            fu = _scale_f16(tl.load(su + o // 16))
+            lg = _e2m1_f16(bg & 15) * fg
+            hg = _e2m1_f16(bg >> 4) * fg
+            lu = _e2m1_f16(bu & 15) * fu
+            hu = _e2m1_f16(bu >> 4) * fu
+            for t in range(q, tl.minimum(cnt, q + TC)):
+                tok = tl.load(stok_ptr + s * TB + t)
+                xb = xs_ptr + tok * H + c * CH + rc
+                xe = tl.load(xb)[None, :]
+                xo = tl.load(xb + nb)[None, :]
+                rg = tl.sum((lg * xe + hg * xo).to(tl.float32), axis=1)
+                ru = tl.sum((lu * xe + hu * xo).to(tl.float32), axis=1)
+                sel = (rt == t - q)[:, None]
+                accg += tl.where(sel, rg[None, :], 0.0)
+                accu += tl.where(sel, ru[None, :], 0.0)
+        if LIM:
+            accg = tl.minimum(accg, lim)
+            accu = tl.minimum(tl.maximum(accu, -lim), lim)
+        a = accg / (1.0 + tl.exp(-accg)) * accu
+        tl.store(act_ptr + (s * TB + q + rt)[:, None] * I + p[None, :],
+                 a.to(tl.float16), mask=(q + rt < cnt)[:, None])
 
 
 @triton.jit
 def _w2_kernel(act_ptr, w_ptr, s_ptr, sexp_ptr, scnt_ptr, srt_ptr, wr_ptr,
-               c2_ptr, H, I, TB: tl.constexpr, BN: tl.constexpr,
+               c2_ptr, H, I, TB: tl.constexpr, TC: tl.constexpr, BN: tl.constexpr,
                CH: tl.constexpr):
     """Slot s, rows [pn*BN, +BN) of w2 over the slot's act rows; c2[route]
     = row sums times the route weight (fp32)."""
@@ -249,35 +261,37 @@ def _w2_kernel(act_ptr, w_ptr, s_ptr, sexp_ptr, scnt_ptr, srt_ptr, wr_ptr,
         return
     cnt = tl.load(scnt_ptr + s)
     rn = pn * BN + tl.arange(0, BN)
-    rt = tl.arange(0, TB)
+    rt = tl.arange(0, TC)
     rc = tl.arange(0, CH)
     nb = I // 2
     G = I // 32
     wb = w_ptr + e.to(tl.int64) * (H * nb) + rn[:, None] * nb
     sb = s_ptr + e.to(tl.int64) * (H * G) + rn[:, None] * G
-    acc = tl.zeros((TB, BN), dtype=tl.float32)
-    for c in range(nb // CH):
-        o = c * CH + rc[None, :]
-        b = tl.load(wb + o)
-        f = _scale_f16(tl.load(sb + o // 16))
-        lo = _e2m1_f16(b & 15) * f
-        hi = _e2m1_f16(b >> 4) * f
-        for t in range(cnt):
-            ab = act_ptr + (s * TB + t) * I + c * CH + rc
-            xe = tl.load(ab)[None, :]
-            xo = tl.load(ab + nb)[None, :]
-            r = tl.sum((lo * xe + hi * xo).to(tl.float32), axis=1)
-            acc += tl.where((rt == t)[:, None], r[None, :], 0.0)
-    tm = rt < cnt
-    route = tl.load(srt_ptr + s * TB + rt, mask=tm, other=0)
-    wt = tl.load(wr_ptr + route, mask=tm, other=0.0)
-    tl.store(c2_ptr + route[:, None] * H + rn[None, :], acc * wt[:, None],
-             mask=tm[:, None])
+    for q in range(0, cnt, TC):     # TC tokens per pass over the weights
+        acc = tl.zeros((TC, BN), dtype=tl.float32)
+        for c in range(nb // CH):
+            o = c * CH + rc[None, :]
+            b = tl.load(wb + o)
+            f = _scale_f16(tl.load(sb + o // 16))
+            lo = _e2m1_f16(b & 15) * f
+            hi = _e2m1_f16(b >> 4) * f
+            for t in range(q, tl.minimum(cnt, q + TC)):
+                ab = act_ptr + (s * TB + t) * I + c * CH + rc
+                xe = tl.load(ab)[None, :]
+                xo = tl.load(ab + nb)[None, :]
+                r = tl.sum((lo * xe + hi * xo).to(tl.float32), axis=1)
+                acc += tl.where((rt == t - q)[:, None], r[None, :], 0.0)
+        tm = q + rt < cnt
+        route = tl.load(srt_ptr + s * TB + q + rt, mask=tm, other=0)
+        wt = tl.load(wr_ptr + route, mask=tm, other=0.0)
+        tl.store(c2_ptr + route[:, None] * H + rn[None, :], acc * wt[:, None],
+                 mask=tm[:, None])
 
 
 @triton.jit
 def _combine_kernel(c2_ptr, ids_ptr, msk_ptr, hmap_ptr, nl, E, y_addr, H,
-                    KC: tl.constexpr, BLOCK: tl.constexpr):
+                    KC: tl.constexpr, BLOCK: tl.constexpr,
+                    SKIP: tl.constexpr):
     """y[t] = sum over k in order of this device's routes' c2 rows (fp32,
     deterministic); 0 for a token with none. y_addr: a work buffer or the
     shared y block's device view (zero-copy)."""
@@ -286,6 +300,12 @@ def _combine_kernel(c2_ptr, ids_ptr, msk_ptr, hmap_ptr, nl, E, y_addr, H,
     h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     hm = h < H
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    if SKIP:
+        q = t * KC + tl.arange(0, KC)
+        qe = tl.minimum(tl.maximum(tl.load(ids_ptr + q), 0), E)
+        qo = (tl.load(msk_ptr + q) != 0) & (tl.load(hmap_ptr + qe) < nl)
+        if tl.sum(qo.to(tl.int32), axis=0) == 0:
+            return
     for k in tl.static_range(KC):
         j = t * KC + k
         e = tl.minimum(tl.maximum(tl.load(ids_ptr + j), 0), E)
@@ -465,7 +485,7 @@ class Layer:
 class Runner:
     """Work buffers + the per-(layer, bucket) forward and its graphs."""
 
-    def __init__(self, H, I, E, kc, tcap, lim, dev):
+    def __init__(self, H, I, E, kc, tcap, lim, dev, skip=False):
         self.H, self.I, self.E, self.kc, self.tcap = H, I, E, kc, tcap
         self.lim = lim
         self.dev = dev
@@ -491,14 +511,26 @@ class Runner:
         self.act = torch.zeros((R * tb, I), dtype=torch.float16, device=dev)
         self.c2 = torch.zeros((R, H), dtype=torch.float32, device=dev)
         self.yd = torch.zeros((tcap, H), dtype=torch.float32, device=dev)
-        # tiles (rows per program, bytes per row per step), V620 sweep
-        # (M3, 12-20): w13 8/256 at any T; w2 16/128 for one token,
-        # 32/64 above. HELPER_TILES=bn13,ch13,bn2,ch2 overrides.
+        # tiles (rows per program, bytes per row per step), V620 sweep with
+        # a cold cache (12-31): w13 8/512; w2 16/128 for one token, 32/128
+        # above. HELPER_TILES=bn13,ch13,bn2,ch2 overrides. The byte steps
+        # must divide the row (w2 with 2 main GPUs: 576 bytes), see _step.
         ov = os.getenv("HELPER_TILES", "")
         self.tiles = tuple(int(v) for v in ov.split(",")) if ov else None
+        self.tc = int(os.getenv("HELPER_TC", "8"))
+        # True: y rows of tokens without a route here are not written (the
+        # engine's add has the per-token card mask and never reads them)
+        self.skip = skip
         self.buckets = [b for b in BUCKETS if b <= tcap]
         if self.buckets[-1] != tcap:
             self.buckets.append(tcap)
+
+    @staticmethod
+    def _step(nb: int, ch: int) -> int:
+        """Largest power of two <= ch that divides a row of nb bytes."""
+        while nb % ch:
+            ch //= 2
+        return ch
 
     def forward(self, L: Layer, T: int, src=None, y_out=None, ack=None,
                 zc=None, ev=None, upto=4):
@@ -528,11 +560,11 @@ class Runner:
             NR = triton.cdiv(n, 64)
             _front2_kernel[(NR + T * triton.cdiv(H // 2, XB),)](
                 zc[0], zc[1], zc[2], zc[3], L.hmap, L.nl, n, self.E, H,
-                self.ids_d, self.msk_d, self.xs, self.loc, self.wr, NR=NR,
-                RB=64, XB=XB)
+                self.ids_d, self.msk_d, self.xs, self.loc, self.wr, kc,
+                NR=NR, RB=64, XB=XB, KR=triton.next_power_of_2(kc))
             _group_kernel[(L.nl,)](
                 self.loc, n, kc, self.sexp, self.scnt, self.stok, self.srt,
-                R=R, TB=tb)
+                RB=256, TB=tb)
         else:
             _front_kernel[(1 + T * triton.cdiv(H // 2, XB),)](
                 zc[0], zc[1], zc[2], zc[3], L.hmap, L.nl, n, self.E, kc, H,
@@ -544,20 +576,20 @@ class Runner:
         if upto < 1:
             return None
         S = max(1, min(n, L.nl))
-        tl_ = self.tiles or ((8, 256, 16, 128) if T == 1 else (8, 256, 32, 64))
-        bn, ch = tl_[0], tl_[1]
+        tl_ = self.tiles or ((8, 512, 16, 128) if T == 1 else (8, 512, 32, 128))
+        bn, ch = tl_[0], self._step(H // 2, tl_[1])
         _w13_kernel[(I // bn, S)](
             self.xs, L.w13, L.s13, self.sexp, self.scnt, self.stok, self.act,
-            H, I, float(self.lim or 0.0), TB=tb, BN=bn, CH=ch,
+            H, I, float(self.lim or 0.0), TB=tb, TC=min(tb, self.tc), BN=bn, CH=ch,
             LIM=self.lim is not None)
         if ev:
             ev[2].record()
         if upto < 2:
             return None
-        bn, ch = tl_[2], tl_[3]
+        bn, ch = tl_[2], self._step(I // 2, tl_[3])
         _w2_kernel[(H // bn, S)](
             self.act, L.w2, L.s2, self.sexp, self.scnt, self.srt, self.wr,
-            self.c2, H, I, TB=tb, BN=bn, CH=ch)
+            self.c2, H, I, TB=tb, TC=min(tb, self.tc), BN=bn, CH=ch)
         if ev:
             ev[3].record()
         if upto < 3:
@@ -565,7 +597,7 @@ class Runner:
         ya = zc[4] if zc[4] is not None else self.yd.data_ptr()
         _combine_kernel[(T, triton.cdiv(H, 1024))](
             self.c2, self.ids_d, self.msk_d, L.hmap, L.nl, self.E, ya, H,
-            KC=kc, BLOCK=1024)
+            KC=kc, BLOCK=1024, SKIP=self.skip)
         if ev:
             ev[4].record()
         if zc[4] is None and y_out is not None:
@@ -844,7 +876,8 @@ def _daemon(path: str) -> None:
         except OSError:
             pass
         os._exit(0)
-    run = Runner(H, I, E, kc, tcap, cfg.get("lim"), dev)
+    run = Runner(H, I, E, kc, tcap, cfg.get("lim"), dev,
+                 skip=bool(cfg.get("tm")))
     stream = torch.cuda.Stream(device=dev)
     gd = host.dev_ptr(glob.data_ptr())
     hd = host.dev_ptr(hdr.data_ptr())
