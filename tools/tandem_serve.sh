@@ -110,6 +110,8 @@
 #   ROUTE_BIAS=0.3        VQ2 modes: decode routing leans toward GPU-resident experts as the batch grows (no bias at
 #                         one stream); 0 = off (exact routing). Full FP4: 0 by default. See the comment at the setting
 #   VQ_DECAY_S=1          VQ cache memory: expert counts halve every N seconds (default 1; was 30 before 0.3.5)
+#   FP4_DECAY_S=1         full FP4 cache memory, as above (default 1 for DeepSeek on one main GPU, else 5)
+#   FP4_LOADS=32          full FP4: most experts loaded into the GPU cache per pass (default 32 for DeepSeek on one main GPU, else 8)
 # Extra arguments go to `vllm serve`.
 set -euo pipefail
 [ "${SPEC_N:-}" = 0 ] && unset SPEC_N   # SPEC_N=0 means no drafter (vLLM rejects num_speculative_tokens=0)
@@ -337,6 +339,10 @@ if [ -n "${FULL_FP4:-}" ]; then
   # in decode (SA1 trace: +0/-0 per decode window, ~88% hit). Recency wins in replay (tools/fp4_pool_sim.py).
   # Decay 5 s, no hysteresis, async fills (engine VLLM_MOE_W2_FP4_ASYNC=1): PP2 2x PRO 6000 SPLIT=tp 102.3 tok/s
   # (frozen pool ~91; decay 30 s + hysteresis 1.25: 98.2-98.4).
+  # DeepSeek on one main GPU: up to 32 expert loads per cache pass (was 8) and 1 s: +5-12% at 8-64 streams, one stream equal
+  # (RTX PRO 6000, alone and with 2 V620); 256 loads were slower again. Several GPUs and Qwen: not measured, 8 and 5 s
+  if [ "${NGPU:-1}" = 1 ] && [ "$FAMILY" != qwen ]; then FP4_LOADS=${FP4_LOADS:-${VLLM_MOE_W2_DELTA_PROMOTE:-32}}; FP4_DECAY_S=${FP4_DECAY_S:-1}; fi
+  export VLLM_MOE_W2_DELTA_PROMOTE=${FP4_LOADS:-${VLLM_MOE_W2_DELTA_PROMOTE:-8}}
   export VLLM_MOE_W2_DELTA_POLICY=${FP4_POLICY:-freq} VLLM_MOE_W2_DELTA_DECAY_S=${FP4_DECAY_S:-5} \
          VLLM_MOE_W2_PROMO_HYST=${FP4_HYST:-0}
   # FP4_CAP=C: an expert adds at most C to its frequency per manager window (a long prefill cannot flood the pool)

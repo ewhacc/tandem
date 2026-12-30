@@ -1189,7 +1189,7 @@ def _arm_helper(btier, keys, st, H, I, lim, vq) -> None:
     if dyn or _PDYN:
         _S.g_cnt = torch.zeros((n, E), dtype=torch.int32, device=btier.dev)
     raw = (np.fromfile(os.environ["VLLM_MOE_W2_VQ"], dtype=np.uint8)
-           if vq else None)
+           if vq and tier != "w4" else None)   # FP4 rows need no VQ table
     # HF1207f: the helper stores y into the main GPU over P2P (fused
     # combine); the add then reads local memory instead of the pinned block
     p2p = os.getenv("VLLM_MOE_W2_HELPER_P2P", "1") == "1" and not proc

@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.5.0
+# Tandem-vLLM 0.5.1
 
 Run DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next on one or two workstation GPUs. The routed experts live in host
 RAM (DeepSeek: 2-bit VQ codes or the original FP4; Qwen: FP4), a GPU cache holds the most-used ones, and missed
@@ -359,6 +359,7 @@ The 5955WX rows are bound by its DDR4 memory bandwidth once experts run on the C
 | `RAM_COPY=0` | experimental, with `HELPER_AMD`: no full copy of the experts in RAM. `HOT_COPIES=` (default 312 expert slots, 5.5 GiB) and `HOME_SWAPS=` (per second; default 15 below eight cards, else 0) tune the placement |
 | `ROUTE_BIAS=0.3` | VQ2 modes, several streams: routing leans toward GPU-cached experts, from no bias at one token per step to full strength at 12 (default 0.3; `0` = exact routing). GPQA-diamond unchanged. Full FP4: 0 by default; setting it there prints a warning at start. |
 | `VQ_DECAY_S=1` | VQ cache memory: expert use counts halve every N seconds (default 1, was 30: +9% at one stream on mixed prompts) |
+| `FP4_DECAY_S=1`, `FP4_LOADS=32` | full FP4 cache: its memory in seconds, and the most experts it loads per pass (these defaults: DeepSeek on one main GPU; otherwise 5 and 8) |
 | `CAR=1/0`, `AR_OVERLAP=1/0` | two GPUs, prefill: the GPUs exchange int8 partial sums instead of bf16 (about half the bytes; `CAR`), and each MoE slice's exchange overlaps the next slice (`AR_OVERLAP`, same results). Both default on |
 | `VQ_BS=1/0` | SM120 VQ modes: block-scaled VQ prefill kernel with power-of-two activation scales (default 1; `VQ_BS=0` gives the 0.3.1 kernel, KL 0.150 instead of 0.152) |
 
@@ -481,7 +482,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.5.0 |
+| model | status in 0.5.1 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
@@ -516,6 +517,27 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   SM120's block-scaled MMA (`mma_traits_sm120.hpp`), used by our own VQ prefill kernel (0.3.2).
 - **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
   router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes in 0.5.1
+
+- Fixed: full FP4 (`FULL_FP4=`) started from the VQ2 package with an NVIDIA helper GPU (`HELPER_GPU=`) left the helper unused:
+  the log said "helper GPU disabled" and the CPU did its share. Answers were correct, only slower. AMD helper cards,
+  the VQ2 modes, and full FP4 from the checkpoint alone were not affected.
+- With the fix, DeepSeek-V4.1-Flash-1214 on an RTX PRO 6000 (`BASE_GB=65.5 STEP_T=64`) with a second one limited to a 27 GB
+  helper: KL to stock vLLM 0.0072 with and without the helper. 64 streams of similar prompts (GSM8K questions), all tokens /
+  wall time, one run: 498 tok/s without, 637 with `HELPER_SPLIT=alt`. `alt` costs one stream 13% (79 → 68 tok/s);
+  `HELPER_SPLIT=slice` changed neither.
+
+- Full FP4 (DeepSeek, one main GPU): the expert cache follows the load faster. It now loads up to 32 experts per pass (was 8) and
+  its memory is 1 s (was 5 s); `FP4_LOADS=8 FP4_DECAY_S=5` restores the old values. DeepSeek-V4.1-Flash-1214, all tokens /
+  wall time, tok/s; 1–36 streams: 36 varied prompts of 400 tokens, 64 streams: similar prompts (GSM8K questions), 512 tokens:
+
+  | setup | cache | 1 | 8 | 16 | 36 | 64 |
+  |---|---|---|---|---|---|---|
+  | RTX PRO 6000 + CPU | old (8, 5 s) | 73 | 150 | 150 | 133 | 362 |
+  | | new (32, 1 s) | 73 | 168 | 162 | 147 | 404 |
+  | + 2x Radeon PRO V620 | old (8, 5 s) | 70 | 194 | 201 | 182 | 503 |
+  | | new (32, 1 s) | 71 | 207 | 214 | 203 | 554 |
 
 ## Changes in 0.5.0
 
@@ -720,7 +742,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.5.0
+## Not in 0.5.1
 - AMD GPUs as the main GPU, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next (see [Models](#models)); a 2-bit package for Qwen3.8.
 - A partly pinned full FP4 for 256 GB boxes (planned). Full FP4 with a helper GPU works (`HELPER_SPLIT=slice` or
