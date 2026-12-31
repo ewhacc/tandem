@@ -23,6 +23,18 @@ Three modes, from the same package download (full FP4 also needs the original ch
 Every table names the mode it ran. On 64 GB+ cards the VQ2 rows set `FP4_TOP=0`, because those cards default to
 VQ2+FP4. VQ2+FP4 at K=32 runs about 14% slower than VQ2 at one stream (KL 0.121 instead of 0.152).
 
+Which mode?
+
+| you want | use |
+|---|---|
+| many users, highest speed | VQ2 (`FP4_TOP=0`) |
+| a balance of speed and quality | VQ2+FP4, the default on 64 GB+ cards |
+| original quality, one user | full FP4 with the drafter (`SPEC_N=3`) |
+| original quality, several users | full FP4 with [AMD helper cards](#amd-helper-cards-experimental), no drafter |
+
+The more users with different prompts, the larger the speed gap between the modes; see
+[Speed with varied prompts](#speed-with-varied-prompts).
+
 New in 0.5.0: **AMD helper cards** (experimental). Radeon PRO V620 cards next to one NVIDIA card hold and compute
 DeepSeek's full-FP4 experts, optionally without a full copy of the experts in RAM; see
 [AMD helper cards](#amd-helper-cards-experimental). Full FP4 serves up to 32 streams by default (64 with `STEP_T=64`), and
@@ -383,6 +395,24 @@ tokens / wall time (prefill and queueing included). The 1-stream column is the 0
 
 VQ2 is the many-streams mode. Full FP4 computes every expert the GPU cache misses on the CPU in FP4, so more
 streams mostly add CPU work.
+
+### Speed with varied prompts
+
+DeepSeek-V4.1-Flash-1214, version 0.5.2, one RTX PRO 6000. 36 different prompts, 400 generated tokens each, greedy, no
+drafter. All generated tokens / wall time (prefill and queueing included), tok/s, mean of two server runs that differ by
+at most 2%:
+
+| | 1 stream | 8 | 16 | 36 | KL |
+|---|---|---|---|---|---|
+| VQ2 (`BASE_GB=65.5 STEP_T=64 FP4_TOP=0`) | **83** | **323** | **406** | **558** | 0.147 |
+| VQ2+FP4 K=32 (`BASE_GB=65.5 STEP_T=64`) | 76 | 266 | 341 | 421 | 0.109 |
+| full FP4 (`BASE_GB=65.5 STEP_T=64`) | 74 | 168 | 163 | 145 | **0.007** |
+| full FP4 + two V620 (`HELPER_AMD=0,1`) | 70 | 210 | 217 | 203 | **0.007** |
+
+Different prompts need more different experts at once than similar ones (GSM8K), so these numbers are lower than in the
+GSM8K tables at many streams. Part of the VQ modes' lead comes from routing: with several streams they lean towards
+experts that are already on the GPU (`ROUTE_BIAS`), while full FP4 always keeps the model's original routing. The KL
+column was measured on 0.5.0, the V620 row's on 0.5.2.
 
 ### RAM per box
 
