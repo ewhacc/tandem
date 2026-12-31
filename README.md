@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.5.2
+# Tandem-vLLM 0.5.3
 
 Run DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next on one or two workstation GPUs. The routed experts live in host
 RAM (DeepSeek: 2-bit VQ codes or the original FP4; Qwen: FP4), a GPU cache holds the most-used ones, and missed
@@ -353,7 +353,7 @@ The 5955WX rows are bound by its DDR4 memory bandwidth once experts run on the C
 | `RANK=<file>` | checkpoint-only full FP4: the package's `fp4hot/ranking.tsv`, warm-starts the FP4 cache |
 | `ISOLATE=0/1` | several GPUs: vLLM's threads on 2 cores, the CPU experts on the rest (default 1 for full FP4) |
 | `SPEC_N=k` | DSpark speculative decoding with the package's drafter, k draft tokens (unset or 0: off). Pays off at 1–2 streams, when the GPU sets the speed; on CPU-bound boxes it can cost speed. |
-| `STEP_T=` | largest decode step in tokens (streams × (1+k)), up to 64 (above 32: tested in full FP4 only). Default 32 on cards with 48 GB or more without a drafter, else 8 (64 with `HELPER_AMD`). |
+| `STEP_T=` | largest decode step in tokens (streams × (1+k)), up to 128 (above 32: tested in full FP4 and VQ2+FP4 on one card; above 64: only in full FP4 with `HELPER_AMD`). Default 32 on cards with 48 GB or more without a drafter, else 8 (64 with `HELPER_AMD`). |
 | `NUM_SEQS=` | concurrent streams; default `STEP_T/(1+k)` |
 | `CHUNK=` | prefill chunk in tokens: 16384 on 96 GB cards, 4096 on 48 GB cards, 8192 on 20–32 GB cards and 4096 on 16 GB cards (with `LEND`). A too-large CHUNK + BASE pair boots, then runs out of memory on the first long prompt: lower `BASE_GB` by 5. |
 | `LEND=cold\|idle\|off` | prefill VRAM lending, default `cold` on cards under 48 GB: a prefill chunk borrows the expert cache's VRAM beyond one layer and returns it before decode (refills from RAM). `cold`: big chunks also run while other requests decode, and after each one the server runs decode-only steps for as long (`COLD_RATIO=1.0`; lower favors the long prompt). `idle`: chunks above 2048 tokens only while nothing decodes, so running chats nearly stop while a long prompt prefills. Decode speed is unchanged. |
@@ -371,7 +371,7 @@ The 5955WX rows are bound by its DDR4 memory bandwidth once experts run on the C
 | `RAM_COPY=0` | experimental, with `HELPER_AMD`: no full copy of the experts in RAM. `HOT_COPIES=` (default 312 expert slots, 5.5 GiB) and `HOME_SWAPS=` (per second; default 15 below eight cards, else 0) tune the placement |
 | `ROUTE_BIAS=0.3` | VQ2 modes, several streams: routing leans toward GPU-cached experts, from no bias at one token per step to full strength at 12 (default 0.3; `0` = exact routing). GPQA-diamond unchanged. Full FP4: 0 by default; setting it there prints a warning at start. |
 | `VQ_DECAY_S=1` | VQ cache memory: expert use counts halve every N seconds (default 1, was 30: +9% at one stream on mixed prompts) |
-| `FP4_DECAY_S=1`, `FP4_LOADS=32` | full FP4 cache: its memory in seconds, and the most experts it loads per pass (these defaults: DeepSeek on one main GPU; otherwise 5 and 8) |
+| `FP4_DECAY_S=1`, `FP4_LOADS=32` | full FP4 cache: its memory in seconds, and the most experts it loads per pass (these defaults: DeepSeek on one main GPU; otherwise 5 and 8). `FP4_LOADS` also sets the limit of VQ2+FP4 (32 for DeepSeek on one 64 GB+ card without `HELPER_GPU`; otherwise 8) |
 | `CAR=1/0`, `AR_OVERLAP=1/0` | two GPUs, prefill: the GPUs exchange int8 partial sums instead of bf16 (about half the bytes; `CAR`), and each MoE slice's exchange overlaps the next slice (`AR_OVERLAP`, same results). Both default on |
 | `VQ_BS=1/0` | SM120 VQ modes: block-scaled VQ prefill kernel with power-of-two activation scales (default 1; `VQ_BS=0` gives the 0.3.1 kernel, KL 0.150 instead of 0.152) |
 
@@ -405,14 +405,15 @@ at most 2%:
 | | 1 stream | 8 | 16 | 36 | KL |
 |---|---|---|---|---|---|
 | VQ2 (`BASE_GB=65.5 STEP_T=64 FP4_TOP=0`) | **83** | **323** | **406** | **558** | 0.147 |
-| VQ2+FP4 K=32 (`BASE_GB=65.5 STEP_T=64`) | 76 | 266 | 341 | 421 | 0.109 |
+| VQ2+FP4 K=32 (`BASE_GB=65.5 STEP_T=64`) | 77 | 278 | 359 | 469 | 0.109 |
 | full FP4 (`BASE_GB=65.5 STEP_T=64`) | 74 | 168 | 163 | 145 | **0.007** |
 | full FP4 + two V620 (`HELPER_AMD=0,1`) | 70 | 210 | 217 | 203 | **0.007** |
 
 Different prompts need more different experts at once than similar ones (GSM8K), so these numbers are lower than in the
 GSM8K tables at many streams. Part of the VQ modes' lead comes from routing: with several streams they lean towards
 experts that are already on the GPU (`ROUTE_BIAS`), while full FP4 always keeps the model's original routing. The KL
-column was measured on 0.5.0, the V620 row's on 0.5.2.
+column was measured on 0.5.0, the V620 row's on 0.5.2. The K=32 row uses the cache setting that is the default since 0.5.3
+(mean of three runs, one of them on 0.5.3; KL measured again: 0.109).
 
 ### RAM per box
 
@@ -512,7 +513,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.5.2 |
+| model | status in 0.5.3 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
@@ -547,6 +548,25 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   SM120's block-scaled MMA (`mma_traits_sm120.hpp`), used by our own VQ prefill kernel (0.3.2).
 - **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
   router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes in 0.5.3
+
+- VQ2+FP4 (DeepSeek, one card with 64 GB or more, no `HELPER_GPU`): the cache now loads up to 32 experts per pass (was 8), as full FP4
+  does since 0.5.1. `FP4_LOADS=8` restores the old value. KL to stock vLLM is unchanged at 0.109.
+- AMD helper cards return their results in 16 bits instead of 32: half the PCIe traffic on the way back.
+  `VLLM_MOE_W2_HELPER_Y16=0` restores 32 bits. KL is unchanged at 0.0068.
+- DeepSeek-V4.1-Flash-1214 on an RTX PRO 6000, `STEP_T=64`, all tokens / wall time, tok/s, both versions run in turns; 1–36 streams: 36
+  varied prompts of 400 tokens, 64 streams: similar prompts (GSM8K questions), 512 tokens:
+
+  | setup | version | 1 | 8 | 16 | 36 | 64 |
+  |---|---|---|---|---|---|---|
+  | VQ2+FP4 K=32 (one run each) | 0.5.2 | 76 | 266 | 341 | 426 | 841 |
+  | | 0.5.3 | 76 | 277 | 358 | 472 | 851 |
+  | full FP4 + 2x Radeon PRO V620 (mean of two) | 0.5.2 | 70 | 211 | 217 | 203 | 538 |
+  | | 0.5.3 | 70 | 211 | 219 | 203 | 557 |
+
+- `STEP_T` goes up to 128 tokens per step (was 64), so 64 streams can run with a one-token drafter: `HELPER_AMD=0,1 STEP_T=128 SPEC_N=1
+  BASE_GB=52`. With two V620 this helps one stream (70 → 87 tok/s) but not many (64 streams: 526 with the drafter, 557 without).
 
 ## Changes in 0.5.2
 
@@ -789,7 +809,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.5.2
+## Not in 0.5.3
 - AMD GPUs as the main GPU, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next (see [Models](#models)); a 2-bit package for Qwen3.8.
 - A partly pinned full FP4 for 256 GB boxes (planned). Full FP4 with a helper GPU works (`HELPER_SPLIT=slice` or

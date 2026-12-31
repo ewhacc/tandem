@@ -1137,7 +1137,8 @@ inline void gemv_tokens(const uint8_t* plane, const uint8_t* sc, int K, int nb,
 // graph polls the ack before adding y to the layer output.
 
 constexpr int HDR = 16;     // i32 words per layer: 0 req seq, 1 ack seq, 2 T
-constexpr int TMAX = 64;   // = _TCAP in moe_w2_cpu.py
+constexpr int TMAX = 128;  // most tokens per job (array sizes)
+static int g_tcap = 64;    // = _TCAP in moe_w2_cpu.py: tokens per job and stride of the shared blocks (w2e_set_tcap)
 constexpr int KMAX = 16;   // routes per token the job arrays hold (>= _KCAP: DS 8, Qwen3.8 top-10)
 
 inline void cpu_relax() { _mm_pause(); }
@@ -1336,7 +1337,7 @@ struct Engine {
   void gpu_job(int key, int seq) {
     volatile int32_t* hd = hdr + (size_t)key * HDR;
     int T = hd[2];
-    T = T < 1 ? 1 : (T > TMAX ? TMAX : T);
+    T = T < 1 ? 1 : (T > g_tcap ? g_tcap : T);
     g_launch(g_exec[(size_t)key * g_nb + g_bucket[T]], g_stream);
     g_write(g_stream, (uint64_t)(uintptr_t)(hd + 1), (uint32_t)seq, 0);
     n_jobs++;
@@ -1627,12 +1628,12 @@ struct Engine {
     if (phdr) pserved[key] = phdr[(size_t)key * HDR];
     volatile int32_t* hd = hdr + (size_t)key * HDR;
     T = hd[2];
-    if (T > TMAX) T = TMAX;
+    if (T > g_tcap) T = g_tcap;
     // group the masked routes by expert. Weight-0 routes are skipped: under EP the routes of other ranks'
     // experts point at a fallback own expert with weight 0 (moe_w2_ep remap), so with a cold FP4 pool that
     // expert reached the CPU once per foreign route, up to T * top_k pairs (DS1208: 63 at T 16 overflowed the
     // phase-3 arrays sized for one route per token)
-    const int R = TMAX * top_k;
+    const int R = g_tcap * top_k;
     int ex_id[TMAX * KMAX], cnt[TMAX * KMAX], rt[TMAX * KMAX];
     n_ex = 0;
     int nr = 0;
@@ -1719,8 +1720,8 @@ struct Engine {
       pw[p] = wts[i];
     }
     n_pairs = nr;
-    jx = xb + (size_t)key * TMAX * H;
-    jy = y + (size_t)key * TMAX * H;
+    jx = xb + (size_t)key * g_tcap * H;
+    jy = y + (size_t)key * g_tcap * H;
     memset(jy, 0, sizeof(float) * (size_t)T * H);
     if (n_pairs) {
       auto c0 = std::chrono::steady_clock::now();
@@ -1878,6 +1879,12 @@ struct Engine {
 
 extern "C" {
 
+// before any w2e_create*: the token cap; returns the one in force
+int w2e_set_tcap(int t) {
+  if (t >= 1 && t <= TMAX) g_tcap = t;
+  return g_tcap;
+}
+
 void* w2e_create(int n_keys, const uint64_t* host, uint64_t slot_bytes,
                  uint64_t off_s13, uint64_t off_c2, uint64_t off_s2, int H,
                  int I, int top_k, int n_experts, float limit, int n_thr, void* hdr,
@@ -1899,7 +1906,7 @@ void* w2e_create(int n_keys, const uint64_t* host, uint64_t slot_bytes,
     for (int i = 0; i < e->n_thr; i++) e->cpus[i] = cpus[i];
   for (int i = 0; i < n_keys; i++) e->host[i] = (const uint8_t*)host[i];
   for (int t = 0; t < TMAX; t++) e->a1[t].reserve(H);
-  const int R = TMAX * top_k;
+  const int R = g_tcap * top_k;
   e->a2.resize(R);
   for (auto& a : e->a2) a.reserve(I);
   e->h = (float*)aligned_alloc(64, sizeof(float) * (size_t)R * 2 * I);
@@ -1925,7 +1932,7 @@ void* w2e_create_gpu(int n_keys, void* hdr, void* glob, void* ctx,
   e->g_ctx = ctx; e->g_stream = stream; e->g_nb = nb;
   for (size_t i = 0; i < (size_t)n_keys * nb; i++)
     e->g_exec.push_back((void*)(uintptr_t)execs[i]);
-  e->g_bucket.assign(bucket, bucket + TMAX + 1);
+  e->g_bucket.assign(bucket, bucket + g_tcap + 1);
   e->cpus.assign(1, -1);
   e->master = std::thread(&Engine::master_loop, e);
   return e;

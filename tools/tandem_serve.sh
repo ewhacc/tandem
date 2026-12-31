@@ -77,7 +77,8 @@
 #                         verify steps must fit the decode graphs ((1+k)*NUM_SEQS <= STEP_T), so NUM_SEQS
 #                         defaults to 8/(1+k) (k=3: 2)
 #   STEP_T=N              largest decode step in tokens (seqs x (1+k)) the CUDA graphs cover; default 32 (up to 32
-#                         streams; 64 works too) without a drafter on cards with 48 GB or more, else 8 (smaller cards, or SPEC_N:
+#                         streams; at most 128, above 64 tested only in full FP4 with HELPER_AMD) without a drafter on cards
+#                         with 48 GB or more, else 8 (smaller cards, or SPEC_N:
 #                         a larger step takes GPU memory from the expert cache)
 #   CHUNK=N               tokens per scheduler step (prefill chunk; --max-num-batched-tokens), default 16384 on
 #                         96 GB+ cards (MoE in 8k slices + next-layer prefetch, PFS5), else 4096
@@ -111,7 +112,8 @@
 #                         one stream); 0 = off (exact routing). Full FP4: 0 by default. See the comment at the setting
 #   VQ_DECAY_S=1          VQ cache memory: expert counts halve every N seconds (default 1; was 30 before 0.3.5)
 #   FP4_DECAY_S=1         full FP4 cache memory, as above (default 1 for DeepSeek on one main GPU, else 5)
-#   FP4_LOADS=32          full FP4: most experts loaded into the GPU cache per pass (default 32 for DeepSeek on one main GPU, else 8)
+#   FP4_LOADS=32          full FP4 and VQ2+FP4: most experts loaded into the GPU cache per pass (default 32 for DeepSeek on one
+#                         main GPU, VQ2+FP4: 64 GB+ and no HELPER_GPU; else 8)
 # Extra arguments go to `vllm serve`.
 set -euo pipefail
 [ "${SPEC_N:-}" = 0 ] && unset SPEC_N   # SPEC_N=0 means no drafter (vLLM rejects num_speculative_tokens=0)
@@ -333,6 +335,13 @@ export VLLM_MOE_W2_BASE_POLICY=${VQ_POLICY:-freq} VLLM_MOE_W2_PROMO_HYST=${VQ_HY
 [ -n "${VQ_DECAY_STEPS:-}" ] && export VLLM_MOE_W2_DELTA_DECAY_STEPS=$VQ_DECAY_STEPS
 export VLLM_MOE_W2_FORCE_POOL=1 VLLM_MOE_W2_DELTA_PIN=1 VLLM_MOE_W2_DELTA_POLICY=need
 export VLLM_MOE_W2_REPLAY_MODE=strict VLLM_MOE_W2_BASE_MISS_TOL=0
+if [ -z "${FULL_FP4:-}" ] && [ "$FP4_TOP" -gt 0 ]; then
+  # VQ2+FP4, DeepSeek on one 64 GB+ GPU without a helper: up to 32 expert loads per cache pass (was 8): +5% at 8 and
+  # 16 streams, +11% at 36, one stream equal; same-token KL equal (0.109). Other setups: not measured, 8
+  _L=8; _M=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${GPU:-0}" 2>/dev/null | head -1 || true)
+  [ "${NGPU:-1}" = 1 ] && [ "$FAMILY" != qwen ] && [ -z "${HELPER_GPU:-}" ] && [ "${_M:-0}" -ge 65536 ] && _L=32
+  export VLLM_MOE_W2_DELTA_PROMOTE=${FP4_LOADS:-${VLLM_MOE_W2_DELTA_PROMOTE:-$_L}}
+fi
 if [ -n "${FULL_FP4:-}" ]; then
   # full FP4: the FP4 pool IS the expert cache (no gate), so it must promote on its own. The line above (the VQ2
   # quality tier's "need") used to override the full-FP4 "freq" here: the pool stayed frozen at its RANK warm start
@@ -441,7 +450,7 @@ NUM_SEQS=${NUM_SEQS:-$(( STEP_T / (1 + ${SPEC_N:-0}) ))}
 if [ "$FAMILY" = qwen ] && awk -v k="${KV_GB:-4}" -v n="$NUM_SEQS" 'BEGIN { exit !(k * 4 < n) }'; then
   echo "WARNING: KV_GB=${KV_GB:-4} runs only about $(awk -v k="${KV_GB:-4}" 'BEGIN { printf "%d", k * 4 }') Qwen requests at once (NUM_SEQS=$NUM_SEQS); later ones queue. Use KV_GB>=$(awk -v n="$NUM_SEQS" 'BEGIN { printf "%g", n / 4 }')" >&2
 fi
-CAP=$(for n in 1 2 3 4 5 6 8 12 16 24 32 48 64; do if [ "$n" -le "$STEP_T" ]; then echo -n "$n,"; fi; done)
+CAP=$(for n in 1 2 3 4 5 6 8 12 16 24 32 48 64 96 128; do if [ "$n" -le "$STEP_T" ]; then echo -n "$n,"; fi; done)
 CAP="[${CAP%,}]"
 
 TK=thinking; [ "$FAMILY" = qwen ] && TK=enable_thinking

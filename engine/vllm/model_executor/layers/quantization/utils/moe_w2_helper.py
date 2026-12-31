@@ -123,7 +123,7 @@ def _enable_peer(src: int, dst: int) -> bool:
 # own (not this process's CUDA devices)
 _ROCM = os.getenv("VLLM_MOE_W2_HELPER_ROCM", "").strip()
 _DEV = os.getenv("VLLM_MOE_W2_CPU_HELPER", "").strip() or _ROCM
-BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
+BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 
 
 def enabled() -> bool:

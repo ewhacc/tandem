@@ -291,11 +291,10 @@ def _w2_kernel(act_ptr, w_ptr, s_ptr, sexp_ptr, scnt_ptr, srt_ptr, wr_ptr,
 @triton.jit
 def _combine_kernel(c2_ptr, ids_ptr, msk_ptr, hmap_ptr, nl, E, y_addr, H,
                     KC: tl.constexpr, BLOCK: tl.constexpr,
-                    SKIP: tl.constexpr):
+                    SKIP: tl.constexpr, F16: tl.constexpr):
     """y[t] = sum over k in order of this device's routes' c2 rows (fp32,
     deterministic); 0 for a token with none. y_addr: a work buffer or the
-    shared y block's device view (zero-copy)."""
-    y_ptr = y_addr.to(tl.pointer_type(tl.float32))
+    shared y block's device view (zero-copy). F16: stored as fp16."""
     t = tl.program_id(0)
     h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     hm = h < H
@@ -311,7 +310,12 @@ def _combine_kernel(c2_ptr, ids_ptr, msk_ptr, hmap_ptr, nl, E, y_addr, H,
         e = tl.minimum(tl.maximum(tl.load(ids_ptr + j), 0), E)
         ok = (tl.load(msk_ptr + j) != 0) & (tl.load(hmap_ptr + e) < nl)
         acc += tl.load(c2_ptr + j * H + h, mask=hm & ok, other=0.0)
-    tl.store(y_ptr + t * H + h, acc, mask=hm)
+    if F16:
+        tl.store(y_addr.to(tl.pointer_type(tl.float16)) + t * H + h,
+                 acc.to(tl.float16), mask=hm)
+    else:
+        tl.store(y_addr.to(tl.pointer_type(tl.float32)) + t * H + h, acc,
+                 mask=hm)
 
 
 @triton.jit
@@ -485,7 +489,8 @@ class Layer:
 class Runner:
     """Work buffers + the per-(layer, bucket) forward and its graphs."""
 
-    def __init__(self, H, I, E, kc, tcap, lim, dev, skip=False):
+    def __init__(self, H, I, E, kc, tcap, lim, dev, skip=False,
+                 ydt=torch.float32):
         self.H, self.I, self.E, self.kc, self.tcap = H, I, E, kc, tcap
         self.lim = lim
         self.dev = dev
@@ -510,7 +515,7 @@ class Runner:
         self.srt = torch.zeros(R * tb, **i32)
         self.act = torch.zeros((R * tb, I), dtype=torch.float16, device=dev)
         self.c2 = torch.zeros((R, H), dtype=torch.float32, device=dev)
-        self.yd = torch.zeros((tcap, H), dtype=torch.float32, device=dev)
+        self.yd = torch.zeros((tcap, H), dtype=ydt, device=dev)
         # tiles (rows per program, bytes per row per step), V620 sweep with
         # a cold cache (12-31): w13 8/512; w2 16/128 for one token, 32/128
         # above. HELPER_TILES=bn13,ch13,bn2,ch2 overrides. The byte steps
@@ -535,7 +540,7 @@ class Runner:
     def forward(self, L: Layer, T: int, src=None, y_out=None, ack=None,
                 zc=None, ev=None, upto=4):
         """src: (x [T, H] bf16, ids, w, msk [T * kc]) host tensors copied in
-        (None: the work buffers already hold them); y_out: host y [T, H] f32
+        (None: the work buffers already hold them); y_out: host y [T, H] ydt
         copied back; zc: (x, ids, w, msk, y) device addresses of the shared
         blocks read / written in place instead (no copies); ack: (glob, ack
         word) device addresses for the graph's own ack."""
@@ -597,7 +602,8 @@ class Runner:
         ya = zc[4] if zc[4] is not None else self.yd.data_ptr()
         _combine_kernel[(T, triton.cdiv(H, 1024))](
             self.c2, self.ids_d, self.msk_d, L.hmap, L.nl, self.E, ya, H,
-            KC=kc, BLOCK=1024, SKIP=self.skip)
+            KC=kc, BLOCK=1024, SKIP=self.skip,
+            F16=self.yd.dtype == torch.float16)
         if ev:
             ev[4].record()
         if zc[4] is None and y_out is not None:
@@ -877,7 +883,7 @@ def _daemon(path: str) -> None:
             pass
         os._exit(0)
     run = Runner(H, I, E, kc, tcap, cfg.get("lim"), dev,
-                 skip=bool(cfg.get("tm")))
+                 skip=bool(cfg.get("tm")), ydt=y.dtype)
     stream = torch.cuda.Stream(device=dev)
     gd = host.dev_ptr(glob.data_ptr())
     hd = host.dev_ptr(hdr.data_ptr())

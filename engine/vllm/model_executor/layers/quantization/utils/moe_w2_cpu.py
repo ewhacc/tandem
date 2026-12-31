@@ -43,7 +43,9 @@ logger = init_logger(__name__)
 
 _ON = (os.getenv("VLLM_MOE_W2_CPU", "0") == "1"
        and os.getenv("VLLM_MOE_W2_BASE_DIRECT", "0") == "1")
-_TCAP = 64          # tokens per layer job; = TMAX in moe_w2_cpu.cpp (64 streams, or 16 reqs x 4 rows)
+# tokens per layer job (buffer stride): 64, or 128 when the decode graphs go above 64 (STEP_T: 64 streams with a
+# drafter); at most TMAX in moe_w2_cpu.cpp, which gets it through w2e_set_tcap
+_TCAP = 128 if 64 < int(os.getenv("VLLM_MOE_W2_PREFILL_T", "64")) <= 128 else 64
 _KCAP = 8           # routes per token in the pinned blocks: max(8, model top-k), set at arm
 _KMAX = 16          # = KMAX in moe_w2_cpu.cpp
 _HDR = 16
@@ -331,11 +333,12 @@ def _add_if_kernel(out_ptr, hy_addr, n_ptr, H, BLOCK: tl.constexpr):
 
 @triton.jit
 def _add_multi_kernel(out_ptr, ya_ptr, n_ptr, H, tm_ptr, TM: tl.constexpr,
-                      G: tl.constexpr, BLOCK: tl.constexpr):
+                      G: tl.constexpr, BLOCK: tl.constexpr,
+                      F16: tl.constexpr):
     """_add_if_kernel for a helper group: out += sum over the G devices' y
     (ya_ptr: G addresses, host-pinned or P2P device memory), g in order.
     TM: tm_ptr[t] = the cards with routes of token t; other rows are zero
-    and are not read."""
+    and are not read. F16: the y rows are fp16."""
     t = tl.program_id(0)
     h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     n = tl.load(n_ptr)
@@ -343,15 +346,17 @@ def _add_multi_kernel(out_ptr, ya_ptr, n_ptr, H, tm_ptr, TM: tl.constexpr,
     o = tl.load(out_ptr + t * H + h, mask=m).to(tl.float32)
     tm = tl.load(tm_ptr + t) if TM else 0
     for d in tl.static_range(G):
-        hy = tl.load(ya_ptr + d).to(tl.pointer_type(tl.float32))
+        hy = tl.load(ya_ptr + d).to(
+            tl.pointer_type(tl.float16 if F16 else tl.float32))
         md = m & (((tm >> d) & 1) != 0) if TM else m
-        o += tl.load(hy + t * H + h, mask=md, other=0.0, volatile=True)
+        o += tl.load(hy + t * H + h, mask=md, other=0.0,
+                     volatile=True).to(tl.float32)
     tl.store(out_ptr + t * H + h, o.to(out_ptr.dtype.element_ty), mask=m)
 
 
 @triton.jit
 def _fetch_kernel(ya_ptr, yl_ptr, n_ptr, tm_ptr, T, H, g, G, tcap,
-                  BLOCK: tl.constexpr):
+                  BLOCK: tl.constexpr, F16: tl.constexpr):
     """HELPER_EARLY, grid (T * K, cdiv(H, BLOCK)): copy the rows card g
     computed (tm_ptr bits; HELPER_SCALE: also the cards g + G * k it stands
     for) from host memory to the layer-shared device buffer yl [cards, tcap,
@@ -365,7 +370,8 @@ def _fetch_kernel(ya_ptr, yl_ptr, n_ptr, tm_ptr, T, H, g, G, tcap,
         return
     h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     m = h < H
-    hy = tl.load(ya_ptr + d).to(tl.pointer_type(tl.float32))
+    hy = tl.load(ya_ptr + d).to(
+        tl.pointer_type(tl.float16 if F16 else tl.float32))
     v = tl.load(hy + t * H + h, mask=m, volatile=True)
     tl.store(yl_ptr + (d * tcap + t) * H + h, v, mask=m)
 
@@ -578,6 +584,9 @@ _HELPER_ADD_BLOCK = int(os.getenv("VLLM_MOE_W2_HELPER_ADD_BLOCK", "32"))
 # values in the same order as reading host memory in the add. Needs the token
 # bitmask. The helper wait KPI then counts side-stream time.
 _EARLY = os.getenv("VLLM_MOE_W2_HELPER_EARLY", "0") == "1"
+# ROCm daemons: the cards return their sums as fp16 (half the PCIe bytes; the
+# main GPU adds them to a bf16 row). 0: fp32
+_Y16 = os.getenv("VLLM_MOE_W2_HELPER_Y16", "1") == "1"
 _FETCH_BLOCK = int(os.getenv("VLLM_MOE_W2_HELPER_FETCH_BLOCK", "32"))
 
 
@@ -706,6 +715,10 @@ def _build():
                         "-fPIC", "-o", tmp, src, "-lpthread", "-ldl"], check=True)
         os.replace(tmp, so)
     lib = ctypes.CDLL(so)
+    lib.w2e_set_tcap.restype = ctypes.c_int
+    lib.w2e_set_tcap.argtypes = [ctypes.c_int]
+    if lib.w2e_set_tcap(_TCAP) != _TCAP:
+        raise RuntimeError(f"moe_w2 CPU engine: token cap {_TCAP} refused")
     lib.w2e_create.restype = ctypes.c_void_p
     lib.w2e_create.argtypes = (
         [ctypes.c_int, ctypes.c_void_p] + [ctypes.c_uint64] * 4
@@ -1141,7 +1154,8 @@ def _arm_helper(btier, keys, st, H, I, lim, vq) -> None:
     _S.g_hdr = hproc.pinned((G, n, _HDR), torch.int32, "g_hdr")
     _S.g_glob = hproc.pinned((G, 8), torch.int64, "g_glob")
     _S.g_msk = hproc.pinned((n, _TCAP * _KCAP), torch.int32, "g_msk")
-    _S.g_y = hproc.pinned((G, n, _TCAP, H), torch.float32, "g_y")
+    _S.g_y = hproc.pinned((G, n, _TCAP, H), torch.float16 if _Y16 and proc
+                          and rocm else torch.float32, "g_y")
     _S.g_wait = torch.zeros(2, dtype=torch.int64, device=btier.dev)
     _S.g_n = torch.zeros(n, dtype=torch.int32, device=btier.dev)
     own = torch.zeros((n, E), **pin)
@@ -1810,7 +1824,8 @@ def _fetch(i: int, T: int, H: int) -> None:
             _fetch_kernel[(T * (_S.g_yl.shape[0] // _S.g_G),
                            triton.cdiv(H, _FETCH_BLOCK))](
                 _S.g_ya[i], _S.g_yl, _S.g_n[i:], _S.g_tm[i], T, H, g,
-                _S.g_G, _TCAP, BLOCK=_FETCH_BLOCK, num_warps=1)
+                _S.g_G, _TCAP, BLOCK=_FETCH_BLOCK,
+                F16=_S.g_y.dtype == torch.float16, num_warps=1)
 
 
 def join(layer_key: int, out: torch.Tensor) -> None:
@@ -1830,13 +1845,14 @@ def join(layer_key: int, out: torch.Tensor) -> None:
         torch.cuda.current_stream(out.device).wait_stream(_S.g_side)
         _add_multi_kernel[(T, triton.cdiv(H, 1024))](
             out, _S.g_yla, _S.g_n[i:], H, _S.g_tm[i], TM=True,
-            G=_S.g_yl.shape[0], BLOCK=1024, num_warps=4)
+            G=_S.g_yl.shape[0], BLOCK=1024, F16=False, num_warps=4)
     elif _S.g_eng:
         for g in range(_S.g_G):
             _wait_kernel[(1,)](_S.seq, _S.g_hdr[g, i].data_ptr(), _S.err,
                                _S.g_wait, _S.g_n[i:], SPIN=_SPIN, CHK=True)
         nadd = _S.g_ya.shape[1]     # HELPER_SCALE: K reads per card
-        if nadd == 1 and _S.g_tm is None:
+        f16 = _S.g_y.dtype == torch.float16
+        if nadd == 1 and _S.g_tm is None and not f16:
             _add_if_kernel[(T, triton.cdiv(H, _HELPER_ADD_BLOCK))](
                 out, (_S.g_yd if _S.g_yd is not None else _S.g_y)[0, i]
                 .data_ptr(), _S.g_n[i:], H,
@@ -1847,7 +1863,7 @@ def join(layer_key: int, out: torch.Tensor) -> None:
                 out, _S.g_ya[i], _S.g_n[i:], H,
                 _S.g_tm[i] if _S.g_tm is not None else _S.g_n[i:],
                 TM=_S.g_tm is not None, G=nadd,
-                BLOCK=_HELPER_ADD_BLOCK,
+                BLOCK=_HELPER_ADD_BLOCK, F16=f16,
                 num_warps=1 if _HELPER_ADD_BLOCK <= 256 else 4)
 
 
